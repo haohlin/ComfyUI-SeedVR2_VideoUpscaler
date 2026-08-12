@@ -94,6 +94,27 @@ class ProgressReporter:
             self._thread.join(timeout=max(1.0, self._heartbeat_interval * 2))
             self._thread = None
 
+    def begin_file(self) -> None:
+        """Reset file-local validation state while preserving invocation counters."""
+        if not self.enabled:
+            return
+        with self._lock:
+            self._completed_unique_frames = 0
+            self._total_unique_frames = None
+            self._phase_counters.clear()
+            self._state = {
+                "phase": "preparing",
+                "current_unit": 0,
+                "total_units": 0,
+                "current_frames": 0,
+                "chunk_index": 0,
+                "chunk_count": 0,
+                "chunk_unique_frames": 0,
+                "chunk_context_frames": 0,
+                "completed_unique_frames": 0,
+                "total_unique_frames": 0,
+            }
+
     def emit(
         self,
         event_type: str,

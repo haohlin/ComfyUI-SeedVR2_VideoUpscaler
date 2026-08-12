@@ -111,6 +111,90 @@ class CliProgressLifecycleTests(unittest.TestCase):
         self.assertIs(reporters[0], reporters[1])
         self.assertIsInstance(reporters[0], inference_cli.ProgressReporter)
 
+    def test_jsonl_directory_resets_file_work_without_resetting_sequences(self) -> None:
+        stdout = io.StringIO()
+        first_cap = mock.Mock()
+        second_cap = mock.Mock()
+        for cap, frame_count in ((first_cap, 2), (second_cap, 1)):
+            cap.isOpened.return_value = True
+            cap.get.side_effect = lambda prop, count=frame_count: {
+                inference_cli.cv2.CAP_PROP_FPS: 30.0,
+                inference_cli.cv2.CAP_PROP_FRAME_COUNT: count,
+                inference_cli.cv2.CAP_PROP_FRAME_WIDTH: 2,
+                inference_cli.cv2.CAP_PROP_FRAME_HEIGHT: 2,
+            }.get(prop, 0)
+
+        def input_type(path: str) -> str:
+            return "directory" if path == "inputs" else "video"
+
+        def setup_context(**kwargs: object) -> dict[str, object]:
+            return {
+                "dit_device": "mps",
+                "vae_device": "mps",
+                "compute_dtype": mock.Mock(),
+            }
+
+        def compute_info(**kwargs: object) -> tuple[object, dict[str, object]]:
+            context = kwargs["ctx"]
+            frames = kwargs["images"]
+            context["final_video"] = frames
+            return frames, {}
+
+        def phase(phase_name: str):
+            def run(*args: object, **kwargs: object) -> dict[str, object]:
+                context = kwargs["ctx"]
+                frames = context["final_video"]
+                kwargs["progress_callback"](1, 1, int(frames.shape[0]), phase_name)
+                return context
+
+            return run
+
+        first_frames = inference_cli.torch.zeros((2, 2, 2, 3))
+        second_frames = inference_cli.torch.zeros((1, 2, 2, 3))
+
+        with mock.patch.object(inference_cli, "download_weight", return_value=True), \
+             mock.patch.object(inference_cli, "get_input_type", side_effect=input_type), \
+             mock.patch.object(inference_cli, "get_media_files", return_value=["one.mp4", "two.mp4"]), \
+             mock.patch.object(inference_cli.os.path, "exists", return_value=True), \
+             mock.patch.object(inference_cli.cv2, "VideoCapture", side_effect=[first_cap, second_cap]), \
+             mock.patch.object(inference_cli, "_read_frames_from_cap", side_effect=[first_frames, second_frames]), \
+             mock.patch.object(inference_cli, "get_gpu_backend", return_value="mps"), \
+             mock.patch.object(inference_cli, "_device_id_to_name", return_value="mps"), \
+             mock.patch.object(inference_cli, "_parse_offload_device", return_value=None), \
+             mock.patch.object(inference_cli, "setup_generation_context", side_effect=setup_context), \
+             mock.patch.object(inference_cli, "prepare_runner", return_value=(mock.Mock(), {})), \
+             mock.patch.object(inference_cli, "load_text_embeddings", return_value=mock.Mock()), \
+             mock.patch.object(inference_cli, "compute_generation_info", side_effect=compute_info), \
+             mock.patch.object(inference_cli, "log_generation_start"), \
+             mock.patch.object(inference_cli, "encode_all_batches", side_effect=phase("Phase 1: Encoding")), \
+             mock.patch.object(inference_cli, "upscale_all_batches", side_effect=phase("Phase 2: Upscaling")), \
+             mock.patch.object(inference_cli, "decode_all_batches", side_effect=phase("Phase 3: Decoding")), \
+             mock.patch.object(inference_cli, "postprocess_all_batches", side_effect=phase("Phase 4: Post-processing")), \
+             mock.patch.object(inference_cli, "save_frames_to_video", return_value=None), \
+             contextlib.redirect_stdout(stdout):
+            result = inference_cli.main([
+                "inputs",
+                "--output",
+                "outputs",
+                "--progress_format",
+                "jsonl",
+            ])
+
+        self.assertEqual(result, 0)
+        events = json_events(stdout.getvalue())
+        self.assertEqual([event["sequence"] for event in events], list(range(1, len(events) + 1)))
+        measured = [event for event in events if event["measured_work"]]
+        self.assertEqual([event["work_sequence"] for event in measured], list(range(1, 11)))
+        started = [event for event in events if event["event_type"] == "chunk_started"]
+        completed = [event for event in events if event["event_type"] == "chunk_completed"]
+        self.assertEqual([event["total_unique_frames"] for event in started], [2, 1])
+        self.assertEqual([event["completed_unique_frames"] for event in completed], [2, 1])
+        self.assertEqual(
+            [event["phase"] for event in events if event["event_type"] == "phase_progress"],
+            ["encoding", "upscaling", "decoding", "postprocessing"] * 2,
+        )
+        self.assertEqual(events[-1]["event_type"], "completed")
+
     def test_invalid_progress_format_is_rejected_by_argparse(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as raised:

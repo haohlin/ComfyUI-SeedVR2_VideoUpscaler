@@ -444,6 +444,9 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
     Returns:
         Number of frames written to output
     """
+    if progress is not None:
+        progress.begin_file()
+
     input_type = get_input_type(input_path)
     
     if input_type == "unknown":
