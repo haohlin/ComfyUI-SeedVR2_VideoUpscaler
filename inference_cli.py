@@ -144,13 +144,16 @@ from src.cli_progress import ProgressReporter
 from src.utils.resource_limits import (
     DEFAULT_CHUNK_SIZE,
     MAX_OUTPUT_BYTES,
+    target_dimensions,
     validate_input_size,
     validate_media_workload,
+    validate_multi_gpu_materialization,
 )
-from src.utils.secure_io import atomic_publish, ensure_safe_directory, staging_path
+from src.utils.secure_io import atomic_publish, discard_staged, ensure_safe_directory, staging_path
 debug = Debug(enabled=False)  # Will be enabled via --debug CLI flag
-WORKER_RESULT_TIMEOUT_SECONDS = 30 * 60
-WORKER_HANDOFF_TIMEOUT_SECONDS = 30
+WORKER_QUEUE_TIMEOUT_SECONDS = 5
+WORKER_MIN_RESULT_TIMEOUT_SECONDS = 10 * 60
+WORKER_SECONDS_PER_MEGAPIXEL_FRAME = 60
 
 
 # =============================================================================
@@ -550,6 +553,8 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
                 'video_path': input_path,
                 'start_frame': args.skip_first_frames,
                 'frames_to_process': frames_to_process,
+                'source_width': width,
+                'source_height': height,
             }
             result = _gpu_processing(None, device_list, args, video_info=video_info)
             
@@ -913,10 +918,7 @@ def _save_image_bgr(frame_np: np.ndarray, file_path: str) -> None:
         _enforce_output_size(staged)
         atomic_publish(staged, file_path)
     finally:
-        try:
-            os.unlink(staged)
-        except FileNotFoundError:
-            pass
+        discard_staged(staged)
 
 
 def _enforce_output_size(file_path: str, existing_bytes: int = 0) -> int:
@@ -1301,8 +1303,9 @@ def _worker_process(
     frames_np: Optional[np.ndarray],
     shared_args: Dict[str, Any], 
     return_queue: mp.Queue,
-    done_barrier: mp.Barrier,
-    video_info: Optional[Dict[str, Any]] = None
+    ack_queue: mp.Queue,
+    video_info: Optional[Dict[str, Any]] = None,
+    handoff_timeout_seconds: float = WORKER_MIN_RESULT_TIMEOUT_SECONDS,
 ) -> None:
     """
     Worker process for multi-GPU upscaling.
@@ -1319,7 +1322,7 @@ def _worker_process(
         frames_np: Pre-loaded frames as numpy array, or None for video streaming
         shared_args: Serialized args namespace as dict
         return_queue: Queue for returning results to parent
-        done_barrier: Barrier for synchronizing shared memory handoff
+        ack_queue: Per-worker acknowledgement after parent copies shared result
         video_info: Optional dict with 'video_path', 'start_frame', 'end_frame'
                    for video streaming mode
     """
@@ -1328,6 +1331,7 @@ def _worker_process(
     worker_debug = Debug(enabled=shared_args["debug"], stream=sys.stdout)
     args = argparse.Namespace(**shared_args)
     cap = None
+    result_published = False
     try:
         if video_info is not None:
             segment_frames = video_info['end_frame'] - video_info['start_frame']
@@ -1373,13 +1377,26 @@ def _worker_process(
                 debug=worker_debug,
                 runner_cache=None,
             )
-        return_queue.put((proc_idx, True, result_tensor.share_memory_(), None))
-        done_barrier.wait(timeout=WORKER_HANDOFF_TIMEOUT_SECONDS)
-    except BaseException as exc:
+        return_queue.put(
+            (proc_idx, True, result_tensor.share_memory_(), None),
+            timeout=WORKER_QUEUE_TIMEOUT_SECONDS,
+        )
+        result_published = True
         try:
-            return_queue.put((proc_idx, False, None, f"{type(exc).__name__}: {exc}"))
-        except Exception:
+            ack_queue.get(timeout=handoff_timeout_seconds)
+        except queue.Empty:
+            # Parent may have exited after receiving the result. Do not publish a
+            # contradictory failure after successful handoff.
             pass
+    except BaseException as exc:
+        if not result_published:
+            try:
+                return_queue.put(
+                    (proc_idx, False, None, f"{type(exc).__name__}: {exc}"),
+                    timeout=WORKER_QUEUE_TIMEOUT_SECONDS,
+                )
+            except Exception:
+                pass
     finally:
         if cap is not None:
             cap.release()
@@ -1420,7 +1437,8 @@ def _collect_worker_results(
     workers: List[Any],
     return_queue: Any,
     expected_results: int,
-    timeout_seconds: float = WORKER_RESULT_TIMEOUT_SECONDS,
+    timeout_seconds: float,
+    ack_queues: Optional[List[Any]] = None,
     poll_interval: float = 0.25,
 ) -> List[np.ndarray]:
     if expected_results != len(workers) or expected_results <= 0:
@@ -1447,7 +1465,26 @@ def _collect_worker_results(
         if results[proc_idx] is not None:
             raise RuntimeError("Multi-GPU worker returned duplicate result")
         results[proc_idx] = result_tensor.numpy().copy()
+        if ack_queues is not None:
+            try:
+                ack_queues[proc_idx].put(proc_idx, timeout=WORKER_QUEUE_TIMEOUT_SECONDS)
+            except (IndexError, queue.Full) as exc:
+                raise RuntimeError("Could not acknowledge multi-GPU worker result") from exc
     return [result for result in results if result is not None]
+
+
+def _multi_gpu_result_timeout_seconds(
+    *,
+    target_width: int,
+    target_height: int,
+    assigned_frames: int,
+) -> float:
+    megapixel_frames = target_width * target_height * assigned_frames / 1_000_000
+    return max(
+        WORKER_MIN_RESULT_TIMEOUT_SECONDS,
+        WORKER_MIN_RESULT_TIMEOUT_SECONDS
+        + megapixel_frames * WORKER_SECONDS_PER_MEGAPIXEL_FRAME,
+    )
 
 
 def _single_gpu_direct_processing(
@@ -1512,12 +1549,15 @@ def _gpu_processing(
     overlap = args.temporal_overlap
     shared_args = vars(args).copy()
     work_items = []
+    pending_chunks = []
     
     # Video streaming mode: distribute frame ranges to workers
     if video_info is not None:
         total_frames = video_info['frames_to_process']
         start_frame = video_info['start_frame']
         video_path = video_info['video_path']
+        source_width = int(video_info['source_width'])
+        source_height = int(video_info['source_height'])
         
         assignments = _build_video_worker_assignments(
             start_frame=start_frame,
@@ -1532,10 +1572,16 @@ def _gpu_processing(
                 'end_frame': assignment['end_frame'],
             }
             work_items.append((assignment['device_id'], None, worker_video_info))
+        assigned_frames = sum(
+            assignment['end_frame'] - assignment['start_frame']
+            for assignment in assignments
+        )
     
     # Pre-loaded frames mode (original behavior for images or non-streaming)
     else:
         total_frames = frames_tensor.shape[0]
+        source_height = int(frames_tensor.shape[1])
+        source_width = int(frames_tensor.shape[2])
         
         worker_count = min(total_frames, len(device_list))
         if worker_count <= 0:
@@ -1558,23 +1604,50 @@ def _gpu_processing(
         else:
             chunks = torch.chunk(frames_tensor, worker_count, dim=0)
 
-        for device_id, chunk_tensor in zip(active_devices, chunks):
-            if int(chunk_tensor.shape[0]) <= 0:
-                continue
-            work_items.append((device_id, chunk_tensor.cpu().numpy(), None))
+        pending_chunks = list(zip(active_devices, chunks))
+        assigned_frames = sum(int(chunk_tensor.shape[0]) for _, chunk_tensor in pending_chunks)
+
+    target_width, target_height = target_dimensions(
+        source_width,
+        source_height,
+        args.resolution,
+        args.max_resolution,
+    )
+    validate_multi_gpu_materialization(
+        target_width=target_width,
+        target_height=target_height,
+        assigned_frames=assigned_frames,
+        source_width=source_width,
+        source_height=source_height,
+        source_frames=int(total_frames),
+    )
+
+    # Convert source chunks only after full-result/source-copy admission passes.
+    for device_id, chunk_tensor in pending_chunks:
+        if int(chunk_tensor.shape[0]) <= 0:
+            continue
+        work_items.append((device_id, chunk_tensor.cpu().numpy(), None))
 
     if not work_items:
         raise RuntimeError("Multi-GPU processing produced no worker assignments")
+    result_timeout_seconds = _multi_gpu_result_timeout_seconds(
+        target_width=target_width,
+        target_height=target_height,
+        assigned_frames=assigned_frames,
+    )
     return_queue = mp.Queue(maxsize=len(work_items))
-    done_barrier = mp.Barrier(len(work_items) + 1)
+    ack_queues = [mp.Queue(maxsize=1) for _ in work_items]
     workers = []
     try:
         for idx, (device_id, frames_np, worker_video_info) in enumerate(work_items):
             os.environ["CUDA_VISIBLE_DEVICES"] = device_id
             process = mp.Process(
                 target=_worker_process,
-                args=(idx, device_id, frames_np, shared_args, return_queue, done_barrier),
-                kwargs={'video_info': worker_video_info},
+                args=(idx, device_id, frames_np, shared_args, return_queue, ack_queues[idx]),
+                kwargs={
+                    'video_info': worker_video_info,
+                    'handoff_timeout_seconds': result_timeout_seconds,
+                },
             )
             process.start()
             workers.append(process)
@@ -1582,19 +1655,16 @@ def _gpu_processing(
             workers=workers,
             return_queue=return_queue,
             expected_results=len(workers),
+            timeout_seconds=result_timeout_seconds,
+            ack_queues=ack_queues,
         )
-        done_barrier.wait(timeout=WORKER_HANDOFF_TIMEOUT_SECONDS)
         for process in workers:
-            process.join(timeout=WORKER_HANDOFF_TIMEOUT_SECONDS)
+            process.join(timeout=WORKER_QUEUE_TIMEOUT_SECONDS)
             if process.is_alive():
                 raise RuntimeError("Timed out joining multi-GPU worker")
             if process.exitcode != 0:
                 raise RuntimeError(f"Multi-GPU worker exited with code {process.exitcode}")
     except BaseException:
-        try:
-            done_barrier.abort()
-        except Exception:
-            pass
         for process in workers:
             if process.is_alive():
                 process.terminate()

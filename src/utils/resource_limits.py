@@ -12,9 +12,12 @@ MAX_SOURCE_FRAMES = 216_000
 MAX_TARGET_SHORT_SIDE = 4320
 MAX_TARGET_DIMENSION = 7680
 MAX_TARGET_PIXELS = 7680 * 4320
-MAX_PIXEL_FRAMES = MAX_TARGET_PIXELS * MAX_SOURCE_FRAMES
 MAX_IN_MEMORY_BYTES = 16 * 1024 * 1024 * 1024
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024 * 1024
+# Aggregate decoded RGB output is bounded independently of dimension and frame
+# maxima. This makes long, high-resolution jobs finite even when streamed.
+MAX_PIXEL_FRAMES = MAX_OUTPUT_BYTES // 3
+MULTI_GPU_OUTPUT_COPY_FACTOR = 5
 DEFAULT_CHUNK_SIZE = 25
 
 
@@ -108,3 +111,31 @@ def validate_tensor_workload(
         channels=channels,
         bytes_per_channel=4,
     )
+
+
+def validate_multi_gpu_materialization(
+    *,
+    target_width: int,
+    target_height: int,
+    assigned_frames: int,
+    source_width: int,
+    source_height: int,
+    source_frames: int,
+) -> None:
+    """Reject full-result handoff jobs whose simultaneous copies exceed RAM budget."""
+    values = (
+        target_width,
+        target_height,
+        assigned_frames,
+        source_width,
+        source_height,
+        source_frames,
+    )
+    if any(not isinstance(value, int) or value <= 0 for value in values):
+        raise ValueError("Multi-GPU workload values must be positive integers")
+
+    output_bytes = target_width * target_height * assigned_frames * 3 * 4
+    source_bytes = source_width * source_height * source_frames * 3 * 4
+    peak_bytes = output_bytes * MULTI_GPU_OUTPUT_COPY_FACTOR + source_bytes * 2
+    if peak_bytes > MAX_IN_MEMORY_BYTES:
+        raise ValueError("Multi-GPU result materialization exceeds safety limit")

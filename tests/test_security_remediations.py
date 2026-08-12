@@ -45,6 +45,21 @@ class _FakeProcess:
         return self.exitcode is None
 
 
+class _RecordingQueue:
+    def __init__(self) -> None:
+        self.messages = []
+        self.put_timeouts = []
+
+    def put(self, message: object, *, timeout: float | None = None) -> None:
+        self.messages.append(message)
+        self.put_timeouts.append(timeout)
+
+
+class _TimedOutAckQueue:
+    def get(self, *, timeout: float | None = None) -> object:
+        raise queue.Empty
+
+
 class SecurityRemediationTests(unittest.TestCase):
     def test_publish_workflow_uses_only_full_commit_shas_with_version_comments(self) -> None:
         workflow = Path(".github/workflows/publish.yml").read_text(encoding="utf-8")
@@ -188,6 +203,93 @@ class SecurityRemediationTests(unittest.TestCase):
         args = inference_cli.parse_arguments(["input.mp4"])
         self.assertEqual(args.chunk_size, 25)
 
+    def test_combined_pixel_frame_budget_rejects_individually_valid_long_video(self) -> None:
+        from src.utils.resource_limits import validate_media_workload
+
+        with self.assertRaisesRegex(ValueError, "Pixel-frame workload"):
+            validate_media_workload(
+                width=1920,
+                height=1080,
+                frames=20_000,
+                resolution=1080,
+                max_resolution=0,
+                chunk_size=25,
+            )
+
+    def test_combined_pixel_frame_budget_accepts_normal_video(self) -> None:
+        from src.utils.resource_limits import validate_media_workload
+
+        self.assertEqual(
+            validate_media_workload(
+                width=1920,
+                height=1080,
+                frames=300,
+                resolution=1080,
+                max_resolution=0,
+                chunk_size=25,
+            ),
+            (1920, 1080),
+        )
+
+    def test_multi_gpu_full_result_materialization_is_rejected_before_workers_start(self) -> None:
+        args = inference_cli.parse_arguments(["input.mp4"])
+        video_info = {
+            "video_path": "input.mp4",
+            "start_frame": 0,
+            "frames_to_process": 300,
+            "source_width": 1920,
+            "source_height": 1080,
+        }
+
+        with mock.patch.object(inference_cli.mp, "Process") as process:
+            with self.assertRaisesRegex(ValueError, "Multi-GPU result materialization"):
+                inference_cli._gpu_processing(
+                    None,
+                    ["0", "1"],
+                    args,
+                    video_info=video_info,
+                )
+
+        process.assert_not_called()
+
+    def test_multi_gpu_result_deadline_scales_with_admitted_work(self) -> None:
+        short = inference_cli._multi_gpu_result_timeout_seconds(
+            target_width=1920,
+            target_height=1080,
+            assigned_frames=1,
+        )
+        long = inference_cli._multi_gpu_result_timeout_seconds(
+            target_width=1920,
+            target_height=1080,
+            assigned_frames=300,
+        )
+
+        self.assertGreater(long, short)
+        self.assertGreater(long, 30 * 60)
+
+    def test_worker_ack_timeout_does_not_publish_false_failure(self) -> None:
+        results = _RecordingQueue()
+        args = vars(inference_cli.parse_arguments(["input.png"]))
+
+        with mock.patch.object(
+            inference_cli,
+            "_process_frames_core",
+            return_value=torch.zeros((1, 2, 2, 3), dtype=torch.float32),
+        ):
+            inference_cli._worker_process(
+                0,
+                "0",
+                np.zeros((1, 2, 2, 3), dtype=np.float32),
+                args,
+                results,
+                _TimedOutAckQueue(),
+                handoff_timeout_seconds=0.01,
+            )
+
+        self.assertEqual(len(results.messages), 1)
+        self.assertTrue(results.messages[0][1])
+        self.assertTrue(all(timeout is not None for timeout in results.put_timeouts))
+
     def test_cli_rejects_oversized_dimensions_before_frame_decode(self) -> None:
         cap = mock.Mock()
         cap.isOpened.return_value = True
@@ -280,6 +382,37 @@ class SecurityRemediationTests(unittest.TestCase):
 
             self.assertFalse(downloads.is_file_validated_cached(str(model), expected, directory))
 
+    def test_validated_model_loader_keeps_hashed_file_identity_after_path_swap(self) -> None:
+        from src.core import model_loader
+        from src.utils import secure_io
+        from src.utils.model_registry import MODEL_REGISTRY
+
+        with tempfile.TemporaryDirectory() as raw_directory:
+            directory = str(Path(raw_directory).resolve())
+            model = Path(directory) / "model.safetensors"
+            model.write_bytes(b"trusted-model")
+            expected = __import__("hashlib").sha256(b"trusted-model").hexdigest()
+            loader_paths = []
+
+            def replace_then_load(stable_path: str, **_kwargs: object) -> dict[str, bytes]:
+                loader_paths.append(stable_path)
+                replacement = model.with_suffix(".replacement")
+                replacement.write_bytes(b"evil-model")
+                os.replace(replacement, model)
+                return {"payload": Path(stable_path).read_bytes()}
+
+            with mock.patch.dict(MODEL_REGISTRY, {model.name: mock.Mock(sha256=expected)}), \
+                 mock.patch.object(secure_io, "_HAS_DESCRIPTOR_RELATIVE_IO", False), \
+                 mock.patch.object(model_loader, "SAFETENSORS_AVAILABLE", True), \
+                 mock.patch.object(model_loader, "load_safetensors_file", side_effect=replace_then_load):
+                state = model_loader.load_quantized_state_dict(str(model))
+
+            self.assertEqual(state["payload"], b"trusted-model")
+            self.assertNotEqual(loader_paths, [str(model)])
+            self.assertTrue(loader_paths[0].endswith(".safetensors"))
+            self.assertNotIn("/dev/fd/", loader_paths[0])
+            self.assertFalse(Path(loader_paths[0]).exists())
+
     def test_validation_cache_symlink_does_not_overwrite_target(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             victim = Path(directory) / "victim.json"
@@ -303,6 +436,20 @@ class SecurityRemediationTests(unittest.TestCase):
                 inference_cli._save_image_bgr(
                     np.zeros((2, 2, 3), dtype=np.uint8),
                     str(shared / "output.png"),
+                )
+
+    def test_output_directory_symlink_component_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_directory:
+            directory = Path(raw_directory).resolve()
+            target = directory / "target"
+            target.mkdir()
+            link = directory / "outputs"
+            link.symlink_to(target, target_is_directory=True)
+
+            with self.assertRaisesRegex(RuntimeError, "symlink"):
+                inference_cli._save_image_bgr(
+                    np.zeros((2, 2, 3), dtype=np.uint8),
+                    str(link / "output.png"),
                 )
 
     def test_download_staging_symlink_does_not_overwrite_target(self) -> None:

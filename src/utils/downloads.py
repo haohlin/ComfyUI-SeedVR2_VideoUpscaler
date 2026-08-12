@@ -5,7 +5,9 @@ Handles model and VAE downloads from HuggingFace repositories with integrity val
 
 import os
 import hashlib
+import io
 import json
+from contextlib import contextmanager
 import urllib.request
 from typing import Optional
 from tqdm import tqdm
@@ -22,7 +24,16 @@ from .constants import (
     DOWNLOAD_MAX_RETRIES,
     DOWNLOAD_RETRY_DELAY
 )
-from .secure_io import atomic_publish, atomic_write_json, ensure_safe_directory, staging_path
+from .secure_io import (
+    atomic_publish,
+    atomic_write_json,
+    discard_staged,
+    ensure_safe_directory,
+    open_regular_file_nofollow,
+    open_staged_file,
+    stat_regular_file_nofollow,
+    staging_path,
+)
 
 def load_validation_cache(cache_dir: Optional[str] = None):
     """
@@ -32,12 +43,12 @@ def load_validation_cache(cache_dir: Optional[str] = None):
         cache_dir: Optional directory containing cache file. If None, uses default.
     """
     cache_path = get_validation_cache_path(cache_dir)
-    if os.path.isfile(cache_path) and not os.path.islink(cache_path):
-        try:
-            with open(cache_path, 'r') as f:
-                return json.load(f)
-        except:
-            pass
+    try:
+        with open_regular_file_nofollow(cache_path) as raw_stream:
+            with io.TextIOWrapper(raw_stream, encoding="utf-8") as stream:
+                return json.load(stream)
+    except (OSError, RuntimeError, ValueError, TypeError, json.JSONDecodeError):
+        pass
     return {}
 
 
@@ -68,18 +79,18 @@ def is_file_validated_cached(
         filepath: Path to file to check
         cache_dir: Optional directory containing cache file. If None, uses default.
     """
-    if not expected_hash or not os.path.isfile(filepath) or os.path.islink(filepath):
+    if not expected_hash:
         return False
     
     cache = load_validation_cache(cache_dir)
-    canonical_path = os.path.realpath(filepath)
+    canonical_path = os.path.abspath(filepath)
     cache_key = canonical_path
     
     if cache_key in cache:
         cached = cache[cache_key]
         try:
-            current = os.stat(filepath, follow_symlinks=False)
-        except OSError:
+            current = stat_regular_file_nofollow(filepath)
+        except (OSError, RuntimeError):
             return False
         if (
             cached.get("path") == canonical_path
@@ -104,37 +115,37 @@ def validate_file(filepath: str, expected_hash: Optional[str] = None, cache_dir:
         expected_hash: Optional SHA256 hash to verify against
         cache_dir: Optional directory for cache file. If None, uses default.
     """
-    if not os.path.isfile(filepath) or os.path.islink(filepath):
-        return False
-    
-    file_size = os.path.getsize(filepath)
-    if file_size == 0:
-        return False
-    
-    # Quick safetensors header check
-    if filepath.endswith('.safetensors'):
-        try:
-            with open(filepath, 'rb') as f:
-                header_size = int.from_bytes(f.read(8), 'little')
+    try:
+        with open_regular_file_nofollow(filepath) as stream:
+            file_stat = os.fstat(stream.fileno())
+            file_size = file_stat.st_size
+            if file_size == 0:
+                return False
+
+            if filepath.endswith('.safetensors'):
+                header_size = int.from_bytes(stream.read(8), 'little')
                 if header_size <= 0 or header_size > file_size:
                     return False
-        except:
-            return False
-    
-    # Only calculate hash if we have an expected hash to compare
+                stream.seek(0)
+
+            if expected_hash:
+                sha256 = hashlib.sha256()
+                while chunk := stream.read(DOWNLOAD_CHUNK_SIZE):
+                    sha256.update(chunk)
+                if sha256.hexdigest() != expected_hash:
+                    return False
+
+                current = stat_regular_file_nofollow(filepath)
+                identity = (
+                    "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns"
+                )
+                if any(getattr(current, field) != getattr(file_stat, field) for field in identity):
+                    return False
+    except (OSError, RuntimeError, ValueError):
+        return False
+
     if expected_hash:
-        sha256 = hashlib.sha256()
-        with open(filepath, "rb") as f:
-            while chunk := f.read(DOWNLOAD_CHUNK_SIZE):
-                sha256.update(chunk)
-        actual_hash = sha256.hexdigest()
-        
-        if actual_hash != expected_hash:
-            return False
-        
-        # Update cache with validated info
-        file_stat = os.stat(filepath, follow_symlinks=False)
-        canonical_path = os.path.realpath(filepath)
+        canonical_path = os.path.abspath(filepath)
         cache = load_validation_cache(cache_dir)
         cache[canonical_path] = {
             "path": canonical_path,
@@ -146,8 +157,36 @@ def validate_file(filepath: str, expected_hash: Optional[str] = None, cache_dir:
             "hash": expected_hash,
         }
         save_validation_cache(cache, cache_dir)
-    
+
     return True
+
+
+@contextmanager
+def open_validated_model(filepath: str, expected_hash: str):
+    """Yield a private immutable copy hashed from one no-follow source handle."""
+    staged = staging_path(filepath)
+    try:
+        with open_regular_file_nofollow(filepath) as source, \
+             open_staged_file(staged, "wb") as destination:
+            file_stat = os.fstat(source.fileno())
+            if file_stat.st_size <= 0:
+                raise RuntimeError("Model file is empty")
+            sha256 = hashlib.sha256()
+            copied = 0
+            while chunk := source.read(DOWNLOAD_CHUNK_SIZE):
+                sha256.update(chunk)
+                destination.write(chunk)
+                copied += len(chunk)
+            destination.flush()
+            os.fsync(destination.fileno())
+            fchmod = getattr(os, "fchmod", None)
+            if fchmod is not None:
+                fchmod(destination.fileno(), 0o400)
+            if copied != file_stat.st_size or sha256.hexdigest() != expected_hash:
+                raise RuntimeError("Model file hash validation failed")
+        yield str(staged)
+    finally:
+        discard_staged(staged)
 
 
 def download_with_resume(url: str, filepath: str, debug=None) -> bool:
@@ -166,7 +205,7 @@ def download_with_resume(url: str, filepath: str, debug=None) -> bool:
                        unit_scale=True, unit_divisor=1024, 
                        desc=os.path.basename(filepath))
             
-            with open(temp_file, 'wb') as f:
+            with open_staged_file(temp_file, 'wb') as f:
                 while chunk := response.read(DOWNLOAD_CHUNK_SIZE):
                     f.write(chunk)
                     pbar.update(len(chunk))
@@ -181,10 +220,7 @@ def download_with_resume(url: str, filepath: str, debug=None) -> bool:
         return False
     finally:
         if temp_file:
-            try:
-                os.unlink(temp_file)
-            except FileNotFoundError:
-                pass
+            discard_staged(temp_file)
 
 
 def download_weight(dit_model: str, vae_model: str, model_dir: Optional[str] = None, debug=None) -> bool:
@@ -254,7 +290,7 @@ def download_weight(dit_model: str, vae_model: str, model_dir: Optional[str] = N
                 os.remove(filepath)
                 # Clear from cache
                 cache = load_validation_cache(cache_dir)
-                cache_key = os.path.realpath(filepath)
+                cache_key = os.path.abspath(filepath)
                 if cache_key in cache:
                     del cache[cache_key]
                     save_validation_cache(cache, cache_dir)

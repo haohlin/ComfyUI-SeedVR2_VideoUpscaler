@@ -76,6 +76,8 @@ if GGUF_AVAILABLE:
     from ..optimization.gguf_ops import replace_linear_with_quantized
 
 from ..utils.constants import get_script_directory, suppress_tensor_warnings
+from ..utils.downloads import open_validated_model
+from ..utils.model_registry import MODEL_REGISTRY
 
 # Get script directory for config paths
 script_directory = get_script_directory()
@@ -101,12 +103,26 @@ def load_quantized_state_dict(checkpoint_path: str, device: torch.device = torch
         - SafeTensors files use optimized loading with direct device placement
         - PyTorch files use memory-mapped loading to reduce RAM usage
     """
+    model_info = MODEL_REGISTRY.get(os.path.basename(checkpoint_path))
+    if model_info is not None and model_info.sha256:
+        with open_validated_model(checkpoint_path, model_info.sha256) as stable_path:
+            return _load_quantized_state_dict_path(stable_path, checkpoint_path, device, debug)
+    return _load_quantized_state_dict_path(checkpoint_path, checkpoint_path, device, debug)
+
+
+def _load_quantized_state_dict_path(
+    loader_path: str,
+    format_path: str,
+    device: torch.device,
+    debug: Optional['Debug'],
+) -> Dict[str, torch.Tensor]:
+    """Load from stable descriptor path while selecting format from public filename."""
     device_str = str(device)
     
-    if checkpoint_path.endswith('.safetensors'):
+    if format_path.endswith('.safetensors'):
         if not SAFETENSORS_AVAILABLE:
             error_msg = (
-                f"Cannot load {os.path.basename(checkpoint_path)}\n"
+                f"Cannot load {os.path.basename(format_path)}\n"
                 f"SafeTensors library is required but not installed.\n"
                 f"Please install it with: pip install safetensors"
             )
@@ -118,7 +134,7 @@ def load_quantized_state_dict(checkpoint_path: str, device: torch.device = torch
         
         # Try direct device loading first (optimal path)
         try:
-            state = load_safetensors_file(checkpoint_path, device=device_str)
+            state = load_safetensors_file(loader_path, device=device_str)
         except RuntimeError as e:
             # MPS allocator fallback: some PyTorch/macOS versions have issues with
             # direct MPS loading (allocation failures, watermark errors, etc.)
@@ -132,23 +148,23 @@ def load_quantized_state_dict(checkpoint_path: str, device: torch.device = torch
                 if debug:
                     debug.log("Using CPU intermediate loading for MPS compatibility", 
                             category="info", indent_level=1)
-                state = load_safetensors_file(checkpoint_path, device="cpu")
+                state = load_safetensors_file(loader_path, device="cpu")
                 # Tensors will be moved to MPS during model.load_state_dict()
             else:
                 # Re-raise if it's a different error (file corruption, etc.)
                 raise
-    elif checkpoint_path.endswith('.gguf'):
-        validate_gguf_availability(f"load {os.path.basename(checkpoint_path)}", debug)
+    elif format_path.endswith('.gguf'):
+        validate_gguf_availability(f"load {os.path.basename(format_path)}", debug)
         state = _load_gguf_state(
-                    checkpoint_path=checkpoint_path, 
+                    checkpoint_path=loader_path,
                     device=device, 
                     debug=debug, 
                     handle_prefix="model.diffusion_model."
                 )
-    elif checkpoint_path.endswith('.pth'):
-        state = torch.load(checkpoint_path, map_location=device_str, mmap=True, weights_only=True)
+    elif format_path.endswith('.pth'):
+        state = torch.load(loader_path, map_location=device_str, mmap=True, weights_only=True)
     else:
-        raise ValueError(f"Unsupported checkpoint format. Expected .safetensors or .pth, got: {checkpoint_path}")
+        raise ValueError(f"Unsupported checkpoint format. Expected .safetensors or .pth, got: {format_path}")
     
     return state
 
