@@ -132,6 +132,7 @@ from src.core.generation_phases import (
 )
 from src.utils.debug import Debug
 from src.optimization.memory_manager import clear_memory, get_gpu_backend, is_cuda_available
+from src.cli_progress import ProgressReporter
 debug = Debug(enabled=False)  # Will be enabled via --debug CLI flag
 
 
@@ -1292,7 +1293,7 @@ def _gpu_processing(
 # Argument Parsing
 # =============================================================================
 
-def parse_arguments() -> argparse.Namespace:
+def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     """
     Parse and validate command-line arguments for SeedVR2 CLI.
     
@@ -1479,19 +1480,26 @@ Examples:
     debug_group = parser.add_argument_group('Debugging')
     debug_group.add_argument("--debug", action="store_true",
                         help="Enable verbose debug logging")
+    debug_group.add_argument(
+        "--progress_format",
+        type=str,
+        default="none",
+        choices=["none", "jsonl"],
+        help="Emit opt-in machine-readable progress events (default: none)",
+    )
     
     # Auto-show help if no arguments provided
-    if len(sys.argv) == 1:
-        sys.argv.append('--help')
-
-    return parser.parse_args()
+    effective_argv = sys.argv[1:] if argv is None else argv
+    if not effective_argv:
+        effective_argv = ["--help"]
+    return parser.parse_args(effective_argv)
 
 
 # =============================================================================
 # Main Entry Point
 # =============================================================================
 
-def main() -> None:
+def main(argv: Optional[List[str]] = None) -> int:
     """
     Main entry point for SeedVR2 Video Upscaler CLI.
     
@@ -1508,64 +1516,66 @@ def main() -> None:
         - Provides detailed error messages with traceback
         - Ensures proper cleanup on exit (VRAM automatically freed)
     
-    Raises:
-        SystemExit: On argument validation failure or processing error
+    Returns:
+        Process exit code. Argument parsing errors still raise SystemExit.
     """
     # Parse arguments
-    args = parse_arguments()
+    args = parse_arguments(argv)
 
     # Update debug instance with --debug flag
     debug.enabled = args.debug
+    progress = ProgressReporter(progress_format=args.progress_format)
+    progress.start()
 
-    # print header
-    debug.print_header(cli=True)
-    
-    debug.log("Arguments:", category="setup")
-    for key, value in vars(args).items():
-        debug.log(f"{key}: {value}", category="none", indent_level=1)
-
-    if args.vae_encode_tiled and args.vae_encode_tile_overlap >= args.vae_encode_tile_size:
-        debug.log(f"VAE encode tile overlap ({args.vae_encode_tile_overlap}) must be smaller than tile size ({args.vae_encode_tile_size})", level="ERROR", category="vae", force=True)
-        sys.exit(1)
-    
-    if args.vae_decode_tiled and args.vae_decode_tile_overlap >= args.vae_decode_tile_size:
-        debug.log(f"VAE decode tile overlap ({args.vae_decode_tile_overlap}) must be smaller than tile size ({args.vae_decode_tile_size})", level="ERROR", category="vae", force=True)
-        sys.exit(1)
-    
-    # Validate ffmpeg availability if selected
-    if args.video_backend == "ffmpeg" and shutil.which("ffmpeg") is None:
-        debug.log("--video_backend ffmpeg requires ffmpeg in PATH. Install ffmpeg or use --video_backend opencv", 
-                 level="ERROR", category="setup", force=True)
-        sys.exit(1)
-    
-    # Inform about caching defaults
-    if args.cache_dit and args.dit_offload_device == "none":
-        offload_target = "system memory (CPU)" if get_gpu_backend() != "mps" else "unified memory"
-        debug.log(
-            f"DiT caching enabled: Using default {offload_target} for offload. "
-            "Set --dit_offload_device explicitly to use a different device.",
-            category="cache", force=True
-        )
-    
-    if args.cache_vae and args.vae_offload_device == "none":
-        offload_target = "system memory (CPU)" if get_gpu_backend() != "mps" else "unified memory"
-        debug.log(
-            f"VAE caching enabled: Using default {offload_target} for offload. "
-            "Set --vae_offload_device explicitly to use a different device.",
-            category="cache", force=True
-        )
-
-    if args.debug:
-        if platform.system() == "Darwin":
-            debug.log("You are running on macOS and will use the MPS backend!", category="info", force=True)
-        else:
-            # Show actual CUDA device visibility
-            debug.log(f"CUDA_VISIBLE_DEVICES: {os.environ.get('CUDA_VISIBLE_DEVICES', 'Not set (all)')}", category="device")
-            if is_cuda_available():
-                debug.log(f"torch.cuda.device_count(): {torch.cuda.device_count()}", category="device")
-                debug.log(f"Using device index 0 inside script (mapped to selected GPU)", category="device")
-    
     try:
+        # print header
+        debug.print_header(cli=True)
+
+        debug.log("Arguments:", category="setup")
+        for key, value in vars(args).items():
+            debug.log(f"{key}: {value}", category="none", indent_level=1)
+
+        if args.vae_encode_tiled and args.vae_encode_tile_overlap >= args.vae_encode_tile_size:
+            debug.log(f"VAE encode tile overlap ({args.vae_encode_tile_overlap}) must be smaller than tile size ({args.vae_encode_tile_size})", level="ERROR", category="vae", force=True)
+            return 1
+
+        if args.vae_decode_tiled and args.vae_decode_tile_overlap >= args.vae_decode_tile_size:
+            debug.log(f"VAE decode tile overlap ({args.vae_decode_tile_overlap}) must be smaller than tile size ({args.vae_decode_tile_size})", level="ERROR", category="vae", force=True)
+            return 1
+
+        # Validate ffmpeg availability if selected
+        if args.video_backend == "ffmpeg" and shutil.which("ffmpeg") is None:
+            debug.log("--video_backend ffmpeg requires ffmpeg in PATH. Install ffmpeg or use --video_backend opencv",
+                     level="ERROR", category="setup", force=True)
+            return 1
+
+        # Inform about caching defaults
+        if args.cache_dit and args.dit_offload_device == "none":
+            offload_target = "system memory (CPU)" if get_gpu_backend() != "mps" else "unified memory"
+            debug.log(
+                f"DiT caching enabled: Using default {offload_target} for offload. "
+                "Set --dit_offload_device explicitly to use a different device.",
+                category="cache", force=True
+            )
+
+        if args.cache_vae and args.vae_offload_device == "none":
+            offload_target = "system memory (CPU)" if get_gpu_backend() != "mps" else "unified memory"
+            debug.log(
+                f"VAE caching enabled: Using default {offload_target} for offload. "
+                "Set --vae_offload_device explicitly to use a different device.",
+                category="cache", force=True
+            )
+
+        if args.debug:
+            if platform.system() == "Darwin":
+                debug.log("You are running on macOS and will use the MPS backend!", category="info", force=True)
+            else:
+                # Show actual CUDA device visibility
+                debug.log(f"CUDA_VISIBLE_DEVICES: {os.environ.get('CUDA_VISIBLE_DEVICES', 'Not set (all)')}", category="device")
+                if is_cuda_available():
+                    debug.log(f"torch.cuda.device_count(): {torch.cuda.device_count()}", category="device")
+                    debug.log(f"Using device index 0 inside script (mapped to selected GPU)", category="device")
+
         start_time = time.time()
         
         # Parse GPU list
@@ -1580,9 +1590,11 @@ def main() -> None:
             debug.log(f"Using devices: {device_list}", category="device")
         
         # Download models once before processing
+        progress.emit("model_preparation_started", phase="preparing")
         if not download_weight(dit_model=args.dit_model, vae_model=DEFAULT_VAE, model_dir=args.model_dir, debug=debug):
             debug.log("Failed to download required models. Check console output above.", level="ERROR", category="download", force=True)
-            sys.exit(1)
+            return 1
+        progress.emit("model_preparation_completed", phase="preparing")
         
         # Determine input type and process accordingly
         input_type = get_input_type(args.input)
@@ -1598,7 +1610,7 @@ def main() -> None:
             if not media_files:
                 debug.log(f"No video or image files found in directory: {args.input}", 
                         level="ERROR", category="file", force=True)
-                sys.exit(1)
+                return 1
             
             debug.log(f"Found {len(media_files)} media files to process", category="file", force=True)
             
@@ -1642,7 +1654,8 @@ def main() -> None:
                 # Process with explicit output path and runner cache
                 frames = process_single_file(file_path, args, device_list, output_path, 
                                             format_auto_detected=format_auto_detected,
-                                            runner_cache=runner_cache)
+                                            runner_cache=runner_cache,
+                                            progress=progress)
                 total_frames_processed += frames
                 
                 # Restore original format
@@ -1678,12 +1691,13 @@ def main() -> None:
             
             frames = process_single_file(args.input, args, device_list, args.output,
                                         format_auto_detected=format_auto_detected,
-                                        runner_cache=runner_cache)
+                                        runner_cache=runner_cache,
+                                        progress=progress)
             total_frames_processed += frames
         
         else:
             debug.log(f"Unsupported input type: {args.input}", level="ERROR", category="file", force=True)
-            sys.exit(1)
+            return 1
         
         # Calculate total execution time
         total_time = time.time() - start_time
@@ -1695,18 +1709,22 @@ def main() -> None:
         if total_time > 0 and total_frames_processed > 0:
             fps = total_frames_processed / total_time
             debug.log(f"Average FPS: {fps:.2f} frames/sec", category="timing", force=True)
-        
+
+        progress.emit("completed", phase="completed")
+        return 0
+
     except Exception as e:
         debug.log(f"Error during processing: {e}", level="ERROR", category="generation", force=True)
         import traceback
         traceback.print_exc()
-        sys.exit(1)
-    
+        return 1
+
     finally:
+        progress.close()
         debug.log(f"Process {os.getpid()} terminating - VRAM will be automatically freed", category="cleanup", force=True)
 
         # print footer
         debug.print_footer()
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
