@@ -885,6 +885,18 @@ python inference_cli.py media_folder/ \
     --max_resolution 1920
 ```
 
+### Machine-readable CLI progress
+
+Standalone single-GPU processing can emit opt-in JSON Lines progress:
+
+```bash
+python inference_cli.py input.mp4 --output output.mp4 --progress_format jsonl
+```
+
+Default `--progress_format human` preserves existing human-readable output. JSONL events use schema version `1`; `event_type` is one of `model_preparation_started`, `model_preparation_completed`, `chunk_started`, `phase_progress`, `chunk_completed`, `heartbeat`, `output_started`, and `completed`. `sequence` restarts at 1 per CLI invocation. `work_sequence` advances only for `measured_work=true` phase or chunk-completion events, never for heartbeat. Phase counters come from existing encode, upscale, decode, and post-process callbacks. Chunk fields separate unique source frames from temporal-overlap context so overlap is never double-counted. Each event is flushed immediately, is limited to 4096 UTF-8 bytes, and excludes input/output paths, filenames, credentials, environment values, and model-directory values.
+
+Multi-GPU phase progress is not included in this first version. Absence of heartbeat does not cancel inference; callers retain their own deadline and cancellation policy.
+
 ### Command Line Arguments
 
 **Input/Output:**
