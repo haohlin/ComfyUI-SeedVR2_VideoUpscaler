@@ -543,6 +543,7 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
                     video_backend=args.video_backend, use_10bit=args.use_10bit)
                 if video_writer is not None:
                     video_writer.release()
+                _validate_finalized_video(output_path)
             
             frames_written = result.shape[0]
         
@@ -588,6 +589,8 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
             cap.release()
             if video_writer is not None:
                 video_writer.release()
+            if not is_png:
+                _validate_finalized_video(output_path)
         
         if streaming:
             debug.log("", category="none", force=True)
@@ -810,7 +813,25 @@ def _save_image_bgr(frame_np: np.ndarray, file_path: str) -> None:
         frame_bgr = cv2.cvtColor(frame_np, cv2.COLOR_RGBA2BGRA)
     else:
         frame_bgr = cv2.cvtColor(frame_np, cv2.COLOR_RGB2BGR)
-    cv2.imwrite(file_path, frame_bgr)
+    if not cv2.imwrite(file_path, frame_bgr):
+        raise RuntimeError("Image output write failed")
+
+
+def _validate_finalized_video(file_path: str) -> None:
+    """Fail closed unless finalized output is a nonempty, readable video."""
+    try:
+        if not os.path.isfile(file_path) or os.path.getsize(file_path) <= 0:
+            raise RuntimeError("Finalized video output validation failed")
+    except OSError as exc:
+        raise RuntimeError("Finalized video output validation failed") from exc
+
+    cap = cv2.VideoCapture(file_path)
+    try:
+        readable, frame = cap.read() if cap.isOpened() else (False, None)
+        if not readable or frame is None:
+            raise RuntimeError("Finalized video output validation failed")
+    finally:
+        cap.release()
 
 
 def save_frames_to_video(
@@ -888,6 +909,7 @@ def save_frames_to_image(
     
     frames_np = (frames_tensor.cpu().numpy() * 255.0).astype(np.uint8)
     total = frames_np.shape[0]
+    saved = 0
     
     if start_index == 0:
         debug.log(f"Saving {total} frames as PNGs to directory: {output_dir}", category="file")
@@ -897,11 +919,12 @@ def save_frames_to_image(
         filename = f"{base_name}_{start_index + idx:0{digits}d}.png"
         file_path = os.path.join(output_dir, filename)
         _save_image_bgr(frame, file_path)
+        saved += 1
         if debug.enabled and (idx + 1) % 100 == 0:
             debug.log(f"Saved {idx + 1}/{total} images", category="file")
 
-    debug.log(f"Saved {total} images to '{output_dir}'", category="success")
-    return total
+    debug.log(f"Saved {saved} images to '{output_dir}'", category="success")
+    return saved
 
 
 # =============================================================================

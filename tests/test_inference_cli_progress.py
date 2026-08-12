@@ -23,6 +23,52 @@ class CliProgressLifecycleTests(unittest.TestCase):
     def base_args(self) -> list[str]:
         return ["input.mp4", "--output", "output.mp4"]
 
+    def run_finalized_video_validation(
+        self,
+        *,
+        is_file: bool,
+        size: int,
+        readable: bool,
+    ) -> tuple[int, list[dict[str, object]]]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        input_cap = mock.Mock()
+        input_cap.isOpened.return_value = True
+        input_cap.get.side_effect = lambda prop: {
+            inference_cli.cv2.CAP_PROP_FPS: 30.0,
+            inference_cli.cv2.CAP_PROP_FRAME_COUNT: 1,
+            inference_cli.cv2.CAP_PROP_FRAME_WIDTH: 2,
+            inference_cli.cv2.CAP_PROP_FRAME_HEIGHT: 2,
+        }.get(prop, 0)
+        output_cap = mock.Mock()
+        output_cap.isOpened.return_value = True
+        output_cap.read.return_value = (readable, mock.Mock() if readable else None)
+        writer = mock.Mock()
+
+        with mock.patch.object(inference_cli, "download_weight", return_value=True), \
+             mock.patch.object(inference_cli, "get_input_type", return_value="video"), \
+             mock.patch.object(inference_cli.os.path, "exists", return_value=True), \
+             mock.patch.object(inference_cli.os.path, "isfile", return_value=is_file), \
+             mock.patch.object(inference_cli.os.path, "getsize", return_value=size), \
+             mock.patch.object(
+                 inference_cli.cv2,
+                 "VideoCapture",
+                 side_effect=[input_cap, output_cap],
+             ), \
+             mock.patch.object(
+                 inference_cli,
+                 "_stream_video_chunks",
+                 return_value=[inference_cli.torch.zeros((1, 2, 2, 3))],
+             ), \
+             mock.patch.object(inference_cli, "save_frames_to_video", return_value=writer), \
+             contextlib.redirect_stdout(stdout), \
+             contextlib.redirect_stderr(stderr):
+            result = inference_cli.main(self.base_args() + [
+                "--output_format", "mp4", "--progress_format", "jsonl",
+            ])
+
+        return result, json_events(stdout.getvalue())
+
     def test_default_cli_emits_no_machine_events(self) -> None:
         stdout = io.StringIO()
         with mock.patch.object(inference_cli, "download_weight", return_value=True), \
@@ -153,7 +199,8 @@ class CliProgressLifecycleTests(unittest.TestCase):
                      "_stream_video_chunks",
                      return_value=[inference_cli.torch.zeros((2, 2, 2, 3))],
                  ), \
-                 mock.patch.object(inference_cli, "save_frames_to_video", side_effect=record_events):
+                 mock.patch.object(inference_cli, "save_frames_to_video", side_effect=record_events), \
+                 mock.patch.object(inference_cli, "_validate_finalized_video"):
                 frames = inference_cli.process_single_file(
                     "input.mp4",
                     args,
@@ -199,7 +246,8 @@ class CliProgressLifecycleTests(unittest.TestCase):
                      "_gpu_processing",
                      return_value=inference_cli.torch.zeros((2, 2, 2, 3)),
                  ), \
-                 mock.patch.object(inference_cli, "save_frames_to_video", side_effect=record_events):
+                 mock.patch.object(inference_cli, "save_frames_to_video", side_effect=record_events), \
+                 mock.patch.object(inference_cli, "_validate_finalized_video"):
                 frames = inference_cli.process_single_file(
                     "input.mp4",
                     args,
@@ -268,6 +316,66 @@ class CliProgressLifecycleTests(unittest.TestCase):
         events = json_events(stdout.getvalue())
         self.assertNotIn("completed", [event["event_type"] for event in events])
 
+    def test_false_image_write_returns_nonzero_without_completed(self) -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        frames = inference_cli.torch.zeros((1, 2, 2, 3))
+        with mock.patch.object(inference_cli, "download_weight", return_value=True), \
+             mock.patch.object(inference_cli, "get_input_type", return_value="image"), \
+             mock.patch.object(inference_cli, "extract_frames_from_image", return_value=(frames, 1)), \
+             mock.patch.object(inference_cli, "_single_gpu_direct_processing", return_value=frames), \
+             mock.patch.object(inference_cli.os, "makedirs"), \
+             mock.patch.object(inference_cli.cv2, "imwrite", return_value=False), \
+             contextlib.redirect_stdout(stdout), \
+             contextlib.redirect_stderr(stderr):
+            result = inference_cli.main([
+                "input.png",
+                "--output", "output.png",
+                "--output_format", "png",
+                "--progress_format", "jsonl",
+            ])
+
+        event_types = [event["event_type"] for event in json_events(stdout.getvalue())]
+        self.assertEqual(result, 1)
+        self.assertIn("output_started", event_types)
+        self.assertNotIn("completed", event_types)
+
+    def test_missing_finalized_video_returns_nonzero_without_completed(self) -> None:
+        result, events = self.run_finalized_video_validation(
+            is_file=False,
+            size=128,
+            readable=True,
+        )
+
+        event_types = [event["event_type"] for event in events]
+        self.assertEqual(result, 1)
+        self.assertIn("output_started", event_types)
+        self.assertNotIn("completed", event_types)
+
+    def test_empty_finalized_video_returns_nonzero_without_completed(self) -> None:
+        result, events = self.run_finalized_video_validation(
+            is_file=True,
+            size=0,
+            readable=True,
+        )
+
+        event_types = [event["event_type"] for event in events]
+        self.assertEqual(result, 1)
+        self.assertIn("output_started", event_types)
+        self.assertNotIn("completed", event_types)
+
+    def test_unreadable_finalized_video_returns_nonzero_without_completed(self) -> None:
+        result, events = self.run_finalized_video_validation(
+            is_file=True,
+            size=128,
+            readable=False,
+        )
+
+        event_types = [event["event_type"] for event in events]
+        self.assertEqual(result, 1)
+        self.assertIn("output_started", event_types)
+        self.assertNotIn("completed", event_types)
+
     def test_keyboard_interrupt_propagates_without_completed_event(self) -> None:
         stdout = io.StringIO()
         with mock.patch.object(inference_cli, "download_weight", return_value=True), \
@@ -300,7 +408,11 @@ class CliProgressLifecycleTests(unittest.TestCase):
         self.assertIs(reporters[0], reporters[1])
         self.assertIsInstance(reporters[0], inference_cli.ProgressReporter)
 
-    def test_jsonl_directory_resets_file_work_without_resetting_sequences(self) -> None:
+    @mock.patch.object(inference_cli, "_validate_finalized_video")
+    def test_jsonl_directory_resets_file_work_without_resetting_sequences(
+        self,
+        _validate_finalized_video: mock.Mock,
+    ) -> None:
         stdout = io.StringIO()
         first_cap = mock.Mock()
         second_cap = mock.Mock()
