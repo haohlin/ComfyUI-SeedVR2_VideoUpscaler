@@ -424,7 +424,8 @@ def generate_output_path(input_path: str, output_format: str, output_dir: Option
 
 def process_single_file(input_path: str, args: argparse.Namespace, device_list: List[str], 
                        output_path: Optional[str] = None, format_auto_detected: bool = False,
-                       runner_cache: Optional[Dict[str, Any]] = None) -> int:
+                       runner_cache: Optional[Dict[str, Any]] = None,
+                       progress: Optional[ProgressReporter] = None) -> int:
     """
     Process a single video or image file with optional model caching.
     
@@ -438,6 +439,7 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
         output_path: Optional explicit output path (auto-generated if None)
         format_auto_detected: Whether output format was auto-detected
         runner_cache: Optional cache dict for model reuse across multiple files
+        progress: Optional machine-readable progress reporter
     
     Returns:
         Number of frames written to output
@@ -546,7 +548,8 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
                 runner_cache=runner_cache,
                 log_progress=streaming,
                 total_chunks=total_chunks,
-                cleanup_timer_name="chunk_cleanup"
+                cleanup_timer_name="chunk_cleanup",
+                progress=progress,
             ):
                 chunk_count += 1
                 
@@ -583,7 +586,19 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
     if len(device_list) > 1:
         result = _gpu_processing(frames_tensor, device_list, args)
     else:
-        result = _single_gpu_direct_processing(frames_tensor, args, device_list[0], runner_cache)
+        result = _single_gpu_direct_processing(
+            frames_tensor,
+            args,
+            device_list[0],
+            runner_cache,
+            progress=progress,
+            chunk_index=1,
+            chunk_count=1,
+            chunk_unique_frames=1,
+            chunk_context_frames=0,
+            completed_unique_frames=0,
+            total_unique_frames=1,
+        )
     debug.log(f"Processing time: {time.time() - processing_start:.2f}s", category="timing")
     
     # Save single image
@@ -631,7 +646,8 @@ def _stream_video_chunks(
     log_progress: bool = False,
     total_chunks: int = 0,
     cleanup_timer_name: Optional[str] = None,
-    log_prefix: str = ""
+    log_prefix: str = "",
+    progress: Optional[ProgressReporter] = None,
 ) -> Generator[torch.Tensor, None, None]:
     """
     Generator that streams and processes video chunks.
@@ -662,6 +678,7 @@ def _stream_video_chunks(
     prev_raw_tail = None
     chunk_idx = 0
     streaming = chunk_size < frames_to_process
+    completed_unique_frames = 0
     
     while frames_read < frames_to_process:
         read_count = min(chunk_size, frames_to_process - frames_read)
@@ -692,6 +709,18 @@ def _stream_video_chunks(
             debug.log(f"{log_prefix}Chunk {chunk_idx}/{total_chunks}: {new_frames.shape[0]} new + {context_count} context frames", 
                      category="generation", force=True)
             debug.log("", category="none", force=True)
+
+        if progress is not None and progress.enabled:
+            progress.emit(
+                "chunk_started",
+                phase="encoding",
+                chunk_index=chunk_idx,
+                chunk_count=max(1, total_chunks),
+                chunk_unique_frames=int(new_frames.shape[0]),
+                chunk_context_frames=context_count,
+                completed_unique_frames=completed_unique_frames,
+                total_unique_frames=frames_to_process,
+            )
         
         # Process chunk
         result = _process_frames_core(
@@ -699,7 +728,14 @@ def _stream_video_chunks(
             args=chunk_args,
             device_id=device_id,
             debug=debug,
-            runner_cache=runner_cache
+            runner_cache=runner_cache,
+            progress=progress,
+            chunk_index=chunk_idx,
+            chunk_count=max(1, total_chunks),
+            chunk_unique_frames=int(new_frames.shape[0]),
+            chunk_context_frames=context_count,
+            completed_unique_frames=completed_unique_frames,
+            total_unique_frames=frames_to_process,
         )
         
         # Remove context frames from output
@@ -713,6 +749,19 @@ def _stream_video_chunks(
         del frames
         
         yield result
+
+        completed_unique_frames += int(new_frames.shape[0])
+        if progress is not None and progress.enabled:
+            progress.emit(
+                "chunk_completed",
+                phase="postprocessing",
+                chunk_index=chunk_idx,
+                chunk_count=max(1, total_chunks),
+                chunk_unique_frames=int(new_frames.shape[0]),
+                chunk_context_frames=context_count,
+                completed_unique_frames=completed_unique_frames,
+                total_unique_frames=frames_to_process,
+            )
         
         # Memory cleanup between chunks
         if streaming:
@@ -834,7 +883,14 @@ def _process_frames_core(
     args: argparse.Namespace,
     device_id: str,
     debug: Debug,
-    runner_cache: Optional[Dict[str, Any]] = None
+    runner_cache: Optional[Dict[str, Any]] = None,
+    progress: Optional[ProgressReporter] = None,
+    chunk_index: int = 1,
+    chunk_count: int = 1,
+    chunk_unique_frames: int = 0,
+    chunk_context_frames: int = 0,
+    completed_unique_frames: int = 0,
+    total_unique_frames: int = 0,
 ) -> torch.Tensor:
     """
     Core frame processing logic shared between worker and direct processing.
@@ -913,6 +969,18 @@ def _process_frames_core(
     # Use fixed IDs for CLI caching when enabled
     dit_id = "cli_dit" if cache_dit else None
     vae_id = "cli_vae" if cache_vae else None
+
+    if progress is not None and progress.enabled:
+        progress.emit(
+            "model_preparation_started",
+            phase="preparing",
+            chunk_index=chunk_index,
+            chunk_count=chunk_count,
+            chunk_unique_frames=chunk_unique_frames,
+            chunk_context_frames=chunk_context_frames,
+            completed_unique_frames=completed_unique_frames,
+            total_unique_frames=total_unique_frames,
+        )
     
     runner, cache_context = prepare_runner(
         dit_model=args.dit_model,
@@ -948,6 +1016,28 @@ def _process_frames_core(
     # Preload text embeddings before Phase 1 to avoid sync stall in Phase 2
     ctx['text_embeds'] = load_text_embeddings(script_directory, ctx['dit_device'], ctx['compute_dtype'], debug)
     debug.log("Loaded text embeddings for DiT", category="dit")
+
+    if progress is not None and progress.enabled:
+        progress.emit(
+            "model_preparation_completed",
+            phase="preparing",
+            chunk_index=chunk_index,
+            chunk_count=chunk_count,
+            chunk_unique_frames=chunk_unique_frames,
+            chunk_context_frames=chunk_context_frames,
+            completed_unique_frames=completed_unique_frames,
+            total_unique_frames=total_unique_frames,
+        )
+        phase_callback = progress.phase_callback(
+            chunk_index=chunk_index,
+            chunk_count=chunk_count,
+            chunk_unique_frames=chunk_unique_frames,
+            chunk_context_frames=chunk_context_frames,
+            completed_unique_frames=completed_unique_frames,
+            total_unique_frames=total_unique_frames,
+        )
+    else:
+        phase_callback = None
     
     # Compute generation info and log start (handles prepending internally)
     frames_tensor, gen_info = compute_generation_info(
@@ -971,7 +1061,7 @@ def _process_frames_core(
         batch_size=args.batch_size,
         uniform_batch_size=args.uniform_batch_size,
         seed=args.seed,
-        progress_callback=None, 
+        progress_callback=phase_callback,
         temporal_overlap=args.temporal_overlap,
         resolution=args.resolution,
         max_resolution=args.max_resolution,
@@ -981,7 +1071,7 @@ def _process_frames_core(
     
     # Phase 2: Upscale
     ctx = upscale_all_batches(
-        runner, ctx=ctx, debug=debug, progress_callback=None,
+        runner, ctx=ctx, debug=debug, progress_callback=phase_callback,
         seed=args.seed,
         latent_noise_scale=args.latent_noise_scale,
         cache_model=cache_dit
@@ -989,13 +1079,13 @@ def _process_frames_core(
     
     # Phase 3: Decode
     ctx = decode_all_batches(
-        runner, ctx=ctx, debug=debug, progress_callback=None,
+        runner, ctx=ctx, debug=debug, progress_callback=phase_callback,
         cache_model=cache_vae
     )
     
     # Phase 4: Post-process
     ctx = postprocess_all_batches(
-        ctx=ctx, debug=debug, progress_callback=None,
+        ctx=ctx, debug=debug, progress_callback=phase_callback,
         color_correction=args.color_correction,
         prepend_frames=0,  # Worker mode handles this in main process
         temporal_overlap=args.temporal_overlap,
@@ -1109,7 +1199,14 @@ def _single_gpu_direct_processing(
     frames_tensor: torch.Tensor,
     args: argparse.Namespace,
     device_id: str,
-    runner_cache: Optional[Dict[str, Any]]
+    runner_cache: Optional[Dict[str, Any]],
+    progress: Optional[ProgressReporter] = None,
+    chunk_index: int = 1,
+    chunk_count: int = 1,
+    chunk_unique_frames: int = 0,
+    chunk_context_frames: int = 0,
+    completed_unique_frames: int = 0,
+    total_unique_frames: int = 0,
 ) -> torch.Tensor:
     """
     Direct single-GPU processing with model caching support.
@@ -1121,7 +1218,14 @@ def _single_gpu_direct_processing(
         args=args,
         device_id=device_id,
         debug=debug,
-        runner_cache=runner_cache
+        runner_cache=runner_cache,
+        progress=progress,
+        chunk_index=chunk_index,
+        chunk_count=chunk_count,
+        chunk_unique_frames=chunk_unique_frames,
+        chunk_context_frames=chunk_context_frames,
+        completed_unique_frames=completed_unique_frames,
+        total_unique_frames=total_unique_frames,
     )
 
 

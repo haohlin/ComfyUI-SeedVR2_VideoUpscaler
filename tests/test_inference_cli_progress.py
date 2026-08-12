@@ -127,6 +127,176 @@ class CliProgressLifecycleTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.code, 2)
 
+    def test_single_gpu_core_passes_same_phase_callback_to_four_phases(self) -> None:
+        reporter = mock.Mock()
+        phase_callback = mock.Mock()
+        reporter.enabled = True
+        reporter.phase_callback.return_value = phase_callback
+        runner = mock.Mock()
+        context = {
+            "dit_device": "mps",
+            "vae_device": "mps",
+            "compute_dtype": mock.Mock(),
+        }
+        args = mock.Mock(
+            cache_dit=False,
+            cache_vae=False,
+            dit_offload_device="none",
+            vae_offload_device="none",
+            tensor_offload_device="cpu",
+            compile_dit=False,
+            compile_vae=False,
+            model_dir=None,
+            dit_model="seedvr2_ema_3b_fp8_e4m3fn.safetensors",
+            blocks_to_swap=0,
+            swap_io_components=False,
+            vae_encode_tiled=False,
+            vae_encode_tile_size=1024,
+            vae_encode_tile_overlap=128,
+            vae_decode_tiled=False,
+            vae_decode_tile_size=1024,
+            vae_decode_tile_overlap=128,
+            tile_debug="false",
+            attention_mode="sdpa",
+            resolution=1080,
+            max_resolution=0,
+            batch_size=5,
+            uniform_batch_size=False,
+            seed=42,
+            prepend_frames=0,
+            temporal_overlap=0,
+            input_noise_scale=0.0,
+            color_correction="lab",
+            latent_noise_scale=0.0,
+        )
+        frames = mock.Mock()
+        frames.is_cuda = False
+        frames.is_mps = False
+        frames.dtype = None
+        phase_result = {"final_video": frames}
+
+        with mock.patch.object(inference_cli, "get_gpu_backend", return_value="mps"), \
+             mock.patch.object(inference_cli, "_device_id_to_name", return_value="mps"), \
+             mock.patch.object(inference_cli, "_parse_offload_device", return_value=None), \
+             mock.patch.object(inference_cli, "setup_generation_context", return_value=context), \
+             mock.patch.object(inference_cli, "prepare_runner", return_value=(runner, {})), \
+             mock.patch.object(inference_cli, "load_text_embeddings", return_value=mock.Mock()), \
+             mock.patch.object(inference_cli, "compute_generation_info", return_value=(frames, {})), \
+             mock.patch.object(inference_cli, "log_generation_start"), \
+             mock.patch.object(inference_cli, "encode_all_batches", return_value=context) as encode, \
+             mock.patch.object(inference_cli, "upscale_all_batches", return_value=context) as upscale, \
+             mock.patch.object(inference_cli, "decode_all_batches", return_value=context) as decode, \
+             mock.patch.object(inference_cli, "postprocess_all_batches", return_value=phase_result) as postprocess:
+            inference_cli._process_frames_core(
+                frames,
+                args,
+                "0",
+                inference_cli.debug,
+                progress=reporter,
+                chunk_index=2,
+                chunk_count=5,
+                chunk_unique_frames=20,
+                chunk_context_frames=3,
+                completed_unique_frames=20,
+                total_unique_frames=100,
+            )
+            inference_cli._process_frames_core(
+                frames,
+                args,
+                "0",
+                inference_cli.debug,
+                progress=reporter,
+                chunk_index=3,
+                chunk_count=5,
+                chunk_unique_frames=20,
+                chunk_context_frames=3,
+                completed_unique_frames=40,
+                total_unique_frames=100,
+            )
+
+        reporter.phase_callback.assert_has_calls([
+            mock.call(
+                chunk_index=2,
+                chunk_count=5,
+                chunk_unique_frames=20,
+                chunk_context_frames=3,
+                completed_unique_frames=20,
+                total_unique_frames=100,
+            ),
+            mock.call(
+                chunk_index=3,
+                chunk_count=5,
+                chunk_unique_frames=20,
+                chunk_context_frames=3,
+                completed_unique_frames=40,
+                total_unique_frames=100,
+            ),
+        ])
+        preparation_calls = [
+            call for call in reporter.emit.call_args_list
+            if call.args and call.args[0] in {
+                "model_preparation_started",
+                "model_preparation_completed",
+            }
+        ]
+        self.assertEqual(
+            [call.args[0] for call in preparation_calls],
+            [
+                "model_preparation_started",
+                "model_preparation_completed",
+                "model_preparation_started",
+                "model_preparation_completed",
+            ],
+        )
+        self.assertEqual([call.kwargs["chunk_index"] for call in preparation_calls], [2, 2, 3, 3])
+        self.assertTrue(all(call.kwargs["chunk_context_frames"] == 3 for call in preparation_calls))
+        self.assertIs(encode.call_args.kwargs["progress_callback"], phase_callback)
+        self.assertIs(upscale.call_args.kwargs["progress_callback"], phase_callback)
+        self.assertIs(decode.call_args.kwargs["progress_callback"], phase_callback)
+        self.assertIs(postprocess.call_args.kwargs["progress_callback"], phase_callback)
+
+    def test_streaming_chunks_exclude_overlap_from_completed_work(self) -> None:
+        reporter = mock.Mock()
+        reporter.enabled = True
+        cap = mock.Mock()
+        first = inference_cli.torch.zeros((3, 2, 2, 3))
+        second = inference_cli.torch.zeros((2, 2, 2, 3))
+        results = [
+            inference_cli.torch.zeros((3, 2, 2, 3)),
+            inference_cli.torch.zeros((4, 2, 2, 3)),
+        ]
+
+        with mock.patch.object(inference_cli, "_read_frames_from_cap", side_effect=[first, second]), \
+             mock.patch.object(inference_cli, "_process_frames_core", side_effect=results), \
+             mock.patch.object(inference_cli, "clear_memory"):
+            produced = list(inference_cli._stream_video_chunks(
+                cap=cap,
+                frames_to_process=5,
+                chunk_size=3,
+                overlap=2,
+                args=mock.Mock(prepend_frames=0),
+                device_id="0",
+                debug=inference_cli.debug,
+                runner_cache=None,
+                total_chunks=2,
+                progress=reporter,
+            ))
+
+        self.assertEqual([result.shape[0] for result in produced], [3, 2])
+        started = [
+            call for call in reporter.emit.call_args_list
+            if call.args == ("chunk_started",)
+        ]
+        completed = [
+            call for call in reporter.emit.call_args_list
+            if call.args == ("chunk_completed",)
+        ]
+        self.assertEqual([call.kwargs["chunk_unique_frames"] for call in started], [3, 2])
+        self.assertEqual([call.kwargs["chunk_context_frames"] for call in started], [0, 2])
+        self.assertEqual([call.kwargs["completed_unique_frames"] for call in started], [0, 3])
+        self.assertEqual([call.kwargs["completed_unique_frames"] for call in completed], [3, 5])
+        self.assertTrue(all(call.kwargs["total_unique_frames"] == 5 for call in started + completed))
+
 
 if __name__ == "__main__":
     unittest.main()
