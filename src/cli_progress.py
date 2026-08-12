@@ -60,6 +60,7 @@ class ProgressReporter:
         self._work_sequence = 0
         self._completed_unique_frames = 0
         self._total_unique_frames: int | None = None
+        self._output_started = False
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -243,6 +244,33 @@ class ProgressReporter:
             )
 
         return callback
+
+    def mark_output_started(
+        self,
+        *,
+        chunk_index: int,
+        chunk_count: int,
+        chunk_unique_frames: int,
+        chunk_context_frames: int,
+        completed_unique_frames: int,
+        total_unique_frames: int,
+    ) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            if self._output_started:
+                return
+            self._output_started = True
+        self.emit(
+            "output_started",
+            phase="output",
+            chunk_index=chunk_index,
+            chunk_count=chunk_count,
+            chunk_unique_frames=chunk_unique_frames,
+            chunk_context_frames=chunk_context_frames,
+            completed_unique_frames=completed_unique_frames,
+            total_unique_frames=total_unique_frames,
+        )
 
     def _heartbeat_loop(self) -> None:
         while not self._stop.wait(self._heartbeat_interval):

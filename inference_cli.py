@@ -527,6 +527,15 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
             result = _gpu_processing(None, device_list, args, video_info=video_info)
             
             # Save result
+            if progress is not None and progress.enabled:
+                progress.mark_output_started(
+                    chunk_index=1,
+                    chunk_count=1,
+                    chunk_unique_frames=frames_to_process,
+                    chunk_context_frames=0,
+                    completed_unique_frames=0,
+                    total_unique_frames=frames_to_process,
+                )
             if is_png:
                 save_frames_to_image(result, output_path, base_name)
             else:
@@ -557,6 +566,15 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
                 chunk_count += 1
                 
                 # Save output
+                if progress is not None and progress.enabled:
+                    progress.mark_output_started(
+                        chunk_index=chunk_count,
+                        chunk_count=total_chunks,
+                        chunk_unique_frames=int(result.shape[0]),
+                        chunk_context_frames=0,
+                        completed_unique_frames=frames_written,
+                        total_unique_frames=frames_to_process,
+                    )
                 if is_png:
                     save_frames_to_image(result, output_path, base_name, start_index=frames_written)
                 else:
@@ -607,6 +625,15 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
     # Save single image
     os.makedirs(Path(output_path).parent, exist_ok=True)
     frame_np = (result[0].cpu().numpy() * 255.0).astype(np.uint8)
+    if progress is not None and progress.enabled:
+        progress.mark_output_started(
+            chunk_index=1,
+            chunk_count=1,
+            chunk_unique_frames=1,
+            chunk_context_frames=0,
+            completed_unique_frames=0,
+            total_unique_frames=1,
+        )
     _save_image_bgr(frame_np, output_path)
     
     debug.log(f"Output saved to: {output_path}", category="file", force=True)

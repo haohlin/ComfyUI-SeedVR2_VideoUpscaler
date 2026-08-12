@@ -91,6 +91,195 @@ class CliProgressLifecycleTests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertNotIn("completed", [event["event_type"] for event in json_events(stdout.getvalue())])
 
+    def test_output_event_is_once_and_contains_no_paths(self) -> None:
+        stream = io.StringIO()
+        reporter = inference_cli.ProgressReporter(progress_format="jsonl", stream=stream)
+        reporter.start()
+
+        reporter.mark_output_started(
+            chunk_index=1,
+            chunk_count=3,
+            chunk_unique_frames=3,
+            chunk_context_frames=0,
+            completed_unique_frames=0,
+            total_unique_frames=8,
+        )
+        reporter.mark_output_started(
+            chunk_index=2,
+            chunk_count=3,
+            chunk_unique_frames=3,
+            chunk_context_frames=2,
+            completed_unique_frames=3,
+            total_unique_frames=8,
+        )
+        reporter.close()
+
+        events = json_events(stream.getvalue())
+        output_events = [event for event in events if event["event_type"] == "output_started"]
+        self.assertEqual(len(output_events), 1)
+        serialized = json.dumps(output_events[0]).lower()
+        self.assertNotIn("input.mp4", serialized)
+        self.assertNotIn("output.mp4", serialized)
+        self.assertNotIn("model_dir", serialized)
+
+    def test_single_gpu_video_output_event_precedes_first_write(self) -> None:
+        stream = io.StringIO()
+        reporter = inference_cli.ProgressReporter(progress_format="jsonl", stream=stream)
+        reporter.start()
+        args = inference_cli.parse_arguments([
+            "input.mp4", "--output", "output.mp4", "--output_format", "mp4",
+        ])
+        cap = mock.Mock()
+        cap.isOpened.return_value = True
+        cap.get.side_effect = lambda prop: {
+            inference_cli.cv2.CAP_PROP_FPS: 30.0,
+            inference_cli.cv2.CAP_PROP_FRAME_COUNT: 2,
+            inference_cli.cv2.CAP_PROP_FRAME_WIDTH: 2,
+            inference_cli.cv2.CAP_PROP_FRAME_HEIGHT: 2,
+        }.get(prop, 0)
+        event_types_at_write = []
+
+        def record_events(*args: object, **kwargs: object) -> None:
+            event_types_at_write.append([
+                event["event_type"] for event in json_events(stream.getvalue())
+            ])
+
+        try:
+            with mock.patch.object(inference_cli, "get_input_type", return_value="video"), \
+                 mock.patch.object(inference_cli.os.path, "exists", return_value=True), \
+                 mock.patch.object(inference_cli.cv2, "VideoCapture", return_value=cap), \
+                 mock.patch.object(
+                     inference_cli,
+                     "_stream_video_chunks",
+                     return_value=[inference_cli.torch.zeros((2, 2, 2, 3))],
+                 ), \
+                 mock.patch.object(inference_cli, "save_frames_to_video", side_effect=record_events):
+                frames = inference_cli.process_single_file(
+                    "input.mp4",
+                    args,
+                    ["0"],
+                    output_path="output.mp4",
+                    progress=reporter,
+                )
+        finally:
+            reporter.close()
+
+        self.assertEqual(frames, 2)
+        self.assertEqual(len(event_types_at_write), 1)
+        self.assertIn("output_started", event_types_at_write[0])
+
+    def test_multi_gpu_video_output_event_precedes_first_write(self) -> None:
+        stream = io.StringIO()
+        reporter = inference_cli.ProgressReporter(progress_format="jsonl", stream=stream)
+        reporter.start()
+        args = inference_cli.parse_arguments([
+            "input.mp4", "--output", "output.mp4", "--output_format", "mp4",
+        ])
+        cap = mock.Mock()
+        cap.isOpened.return_value = True
+        cap.get.side_effect = lambda prop: {
+            inference_cli.cv2.CAP_PROP_FPS: 30.0,
+            inference_cli.cv2.CAP_PROP_FRAME_COUNT: 2,
+            inference_cli.cv2.CAP_PROP_FRAME_WIDTH: 2,
+            inference_cli.cv2.CAP_PROP_FRAME_HEIGHT: 2,
+        }.get(prop, 0)
+        event_types_at_write = []
+
+        def record_events(*args: object, **kwargs: object) -> None:
+            event_types_at_write.append([
+                event["event_type"] for event in json_events(stream.getvalue())
+            ])
+
+        try:
+            with mock.patch.object(inference_cli, "get_input_type", return_value="video"), \
+                 mock.patch.object(inference_cli.os.path, "exists", return_value=True), \
+                 mock.patch.object(inference_cli.cv2, "VideoCapture", return_value=cap), \
+                 mock.patch.object(
+                     inference_cli,
+                     "_gpu_processing",
+                     return_value=inference_cli.torch.zeros((2, 2, 2, 3)),
+                 ), \
+                 mock.patch.object(inference_cli, "save_frames_to_video", side_effect=record_events):
+                frames = inference_cli.process_single_file(
+                    "input.mp4",
+                    args,
+                    ["0", "1"],
+                    output_path="output.mp4",
+                    progress=reporter,
+                )
+        finally:
+            reporter.close()
+
+        self.assertEqual(frames, 2)
+        self.assertEqual(len(event_types_at_write), 1)
+        self.assertIn("output_started", event_types_at_write[0])
+
+    def test_image_output_event_precedes_write(self) -> None:
+        stream = io.StringIO()
+        reporter = inference_cli.ProgressReporter(progress_format="jsonl", stream=stream)
+        reporter.start()
+        args = inference_cli.parse_arguments([
+            "input.png", "--output", "output.png", "--output_format", "png",
+        ])
+        event_types_at_write = []
+
+        def record_events(*args: object, **kwargs: object) -> None:
+            event_types_at_write.append([
+                event["event_type"] for event in json_events(stream.getvalue())
+            ])
+
+        try:
+            with mock.patch.object(inference_cli, "get_input_type", return_value="image"), \
+                 mock.patch.object(
+                     inference_cli,
+                     "extract_frames_from_image",
+                     return_value=(inference_cli.torch.zeros((1, 2, 2, 3)), 1),
+                 ), \
+                 mock.patch.object(
+                     inference_cli,
+                     "_single_gpu_direct_processing",
+                     return_value=inference_cli.torch.zeros((1, 2, 2, 3)),
+                 ), \
+                 mock.patch.object(inference_cli.os, "makedirs"), \
+                 mock.patch.object(inference_cli, "_save_image_bgr", side_effect=record_events):
+                frames = inference_cli.process_single_file(
+                    "input.png",
+                    args,
+                    ["0"],
+                    output_path="output.png",
+                    progress=reporter,
+                )
+        finally:
+            reporter.close()
+
+        self.assertEqual(frames, 1)
+        self.assertEqual(len(event_types_at_write), 1)
+        self.assertIn("output_started", event_types_at_write[0])
+
+    def test_processing_exception_returns_nonzero_without_completed(self) -> None:
+        stdout = io.StringIO()
+        with mock.patch.object(inference_cli, "download_weight", return_value=True), \
+             mock.patch.object(inference_cli, "get_input_type", return_value="video"), \
+             mock.patch.object(inference_cli, "process_single_file", side_effect=RuntimeError("failed")), \
+             contextlib.redirect_stdout(stdout):
+            result = inference_cli.main(self.base_args() + ["--progress_format", "jsonl"])
+
+        self.assertEqual(result, 1)
+        events = json_events(stdout.getvalue())
+        self.assertNotIn("completed", [event["event_type"] for event in events])
+
+    def test_keyboard_interrupt_propagates_without_completed_event(self) -> None:
+        stdout = io.StringIO()
+        with mock.patch.object(inference_cli, "download_weight", return_value=True), \
+             mock.patch.object(inference_cli, "get_input_type", return_value="video"), \
+             mock.patch.object(inference_cli, "process_single_file", side_effect=KeyboardInterrupt), \
+             contextlib.redirect_stdout(stdout):
+            with self.assertRaises(KeyboardInterrupt):
+                inference_cli.main(self.base_args() + ["--progress_format", "jsonl"])
+
+        events = json_events(stdout.getvalue())
+        self.assertNotIn("completed", [event["event_type"] for event in events])
+
     def test_directory_files_share_invocation_reporter(self) -> None:
         reporters = []
         stdout = io.StringIO()
