@@ -1483,9 +1483,9 @@ Examples:
     debug_group.add_argument(
         "--progress_format",
         type=str,
-        default="none",
-        choices=["none", "jsonl"],
-        help="Emit opt-in machine-readable progress events (default: none)",
+        default="human",
+        choices=["human", "jsonl"],
+        help="Progress output format: human-readable logs or machine-readable events (default: human)",
     )
     
     # Auto-show help if no arguments provided

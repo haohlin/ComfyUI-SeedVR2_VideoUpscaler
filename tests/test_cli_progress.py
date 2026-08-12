@@ -23,7 +23,7 @@ def parsed_lines(stream: io.StringIO) -> list[dict[str, object]]:
 class ProgressReporterTests(unittest.TestCase):
     def test_disabled_reporter_writes_nothing(self) -> None:
         stream = FlushCountingStream()
-        reporter = ProgressReporter(progress_format="none", stream=stream)
+        reporter = ProgressReporter(progress_format="human", stream=stream)
 
         reporter.start()
         reporter.emit("model_preparation_started", phase="preparing")

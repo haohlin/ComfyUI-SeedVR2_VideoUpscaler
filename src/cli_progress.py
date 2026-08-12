@@ -42,13 +42,13 @@ UPSTREAM_PHASES = {
 class ProgressReporter:
     def __init__(
         self,
-        progress_format: str = "none",
+        progress_format: str = "human",
         stream: TextIO | None = None,
         clock: Callable[[], float] = time.monotonic,
         heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
     ) -> None:
-        if progress_format not in {"none", "jsonl"}:
-            raise ValueError("progress_format must be 'none' or 'jsonl'")
+        if progress_format not in {"human", "jsonl"}:
+            raise ValueError("progress_format must be 'human' or 'jsonl'")
         if heartbeat_interval <= 0:
             raise ValueError("heartbeat_interval must be positive")
         self.enabled = progress_format == "jsonl"

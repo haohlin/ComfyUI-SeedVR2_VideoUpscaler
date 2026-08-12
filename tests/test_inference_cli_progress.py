@@ -34,6 +34,18 @@ class CliProgressLifecycleTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(json_events(stdout.getvalue()), [])
 
+    def test_explicit_human_cli_keeps_human_output_without_machine_events(self) -> None:
+        stdout = io.StringIO()
+        with mock.patch.object(inference_cli, "download_weight", return_value=True), \
+             mock.patch.object(inference_cli, "get_input_type", return_value="video"), \
+             mock.patch.object(inference_cli, "process_single_file", return_value=3), \
+             contextlib.redirect_stdout(stdout):
+            result = inference_cli.main(self.base_args() + ["--progress_format", "human"])
+
+        self.assertEqual(result, 0)
+        self.assertIn("All upscaling processes completed successfully", stdout.getvalue())
+        self.assertEqual(json_events(stdout.getvalue()), [])
+
     def test_jsonl_cli_emits_preparation_then_completed(self) -> None:
         stdout = io.StringIO()
         with mock.patch.object(inference_cli, "download_weight", return_value=True), \
@@ -79,10 +91,39 @@ class CliProgressLifecycleTests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertNotIn("completed", [event["event_type"] for event in json_events(stdout.getvalue())])
 
+    def test_directory_files_share_invocation_reporter(self) -> None:
+        reporters = []
+        stdout = io.StringIO()
+
+        def record_reporter(*args: object, **kwargs: object) -> int:
+            reporters.append(kwargs["progress"])
+            return 1
+
+        with mock.patch.object(inference_cli, "download_weight", return_value=True), \
+             mock.patch.object(inference_cli, "get_input_type", side_effect=["directory", "video", "video", "video", "video"]), \
+             mock.patch.object(inference_cli, "get_media_files", return_value=["one.mp4", "two.mp4"]), \
+             mock.patch.object(inference_cli, "process_single_file", side_effect=record_reporter), \
+             contextlib.redirect_stdout(stdout):
+            result = inference_cli.main(["inputs", "--output", "outputs", "--progress_format", "jsonl"])
+
+        self.assertEqual(result, 0)
+        self.assertEqual(len(reporters), 2)
+        self.assertIs(reporters[0], reporters[1])
+        self.assertIsInstance(reporters[0], inference_cli.ProgressReporter)
+
     def test_invalid_progress_format_is_rejected_by_argparse(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as raised:
                 inference_cli.main(self.base_args() + ["--progress_format", "xml"])
+
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_legacy_none_progress_format_is_rejected_by_argparse(self) -> None:
+        with mock.patch.object(inference_cli, "download_weight", return_value=False), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                inference_cli.main(self.base_args() + ["--progress_format", "none"])
 
         self.assertEqual(raised.exception.code, 2)
 
