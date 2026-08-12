@@ -198,6 +198,76 @@ def stat_regular_file_nofollow(path: str | os.PathLike[str]) -> os.stat_result:
     return file_stat
 
 
+def _file_identity(file_stat: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        file_stat.st_dev,
+        file_stat.st_ino,
+        file_stat.st_size,
+        file_stat.st_mtime_ns,
+        file_stat.st_ctime_ns,
+    )
+
+
+def unlink_regular_file_nofollow(path: str | os.PathLike[str]) -> bool:
+    """Delete only an identity-verified regular final entry under a safe parent."""
+    requested = Path(os.path.abspath(os.fspath(path)))
+    parent, directory_descriptor = _open_safe_directory(requested.parent, create=False)
+    descriptor = None
+    try:
+        try:
+            if directory_descriptor is None:
+                parent_before = os.stat(parent, follow_symlinks=False)
+                entry_before = os.lstat(requested)
+                descriptor = os.open(requested, os.O_RDONLY | _FILE_NOFOLLOW_FLAGS)
+            else:
+                parent_before = os.fstat(directory_descriptor)
+                entry_before = os.stat(
+                    requested.name,
+                    dir_fd=directory_descriptor,
+                    follow_symlinks=False,
+                )
+                descriptor = os.open(
+                    requested.name,
+                    os.O_RDONLY | _FILE_NOFOLLOW_FLAGS,
+                    dir_fd=directory_descriptor,
+                )
+        except FileNotFoundError:
+            return False
+
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(entry_before.st_mode) or not stat.S_ISREG(opened.st_mode):
+            raise RuntimeError("Cleanup path is not a regular file")
+        if _file_identity(entry_before) != _file_identity(opened):
+            raise RuntimeError("Cleanup file identity changed")
+
+        if directory_descriptor is None:
+            entry_current = os.lstat(requested)
+            parent_current = os.stat(parent, follow_symlinks=False)
+            if _file_identity(entry_current) != _file_identity(opened):
+                raise RuntimeError("Cleanup file identity changed")
+            if (parent_before.st_dev, parent_before.st_ino) != (
+                parent_current.st_dev,
+                parent_current.st_ino,
+            ):
+                raise RuntimeError("Cleanup directory identity changed")
+            os.unlink(requested)
+        else:
+            entry_current = os.stat(
+                requested.name,
+                dir_fd=directory_descriptor,
+                follow_symlinks=False,
+            )
+            if _file_identity(entry_current) != _file_identity(opened):
+                raise RuntimeError("Cleanup file identity changed")
+            os.unlink(requested.name, dir_fd=directory_descriptor)
+        return True
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if directory_descriptor is not None:
+            os.close(directory_descriptor)
+
+
 def staging_path(destination: str | os.PathLike[str]) -> StagedPath:
     requested = Path(os.path.abspath(os.fspath(destination)))
     parent, descriptor = _open_safe_directory(requested.parent)

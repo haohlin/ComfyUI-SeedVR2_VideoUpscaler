@@ -64,6 +64,7 @@ from ..utils.color_fix import (
     wavelet_reconstruction,
     adaptive_instance_normalization
 )
+from ..utils.resource_limits import validate_tensor_workload
 
 
 def _prepare_video_batch(
@@ -231,6 +232,16 @@ def encode_all_batches(
     if images is None:
         raise ValueError("Images to encode must be provided")
     else:
+        # Direct callers must cross the same admission boundary before any
+        # context retention, transform allocation, or model materialization.
+        validate_tensor_workload(
+            images,
+            resolution=resolution,
+            max_resolution=max_resolution,
+            batch_size=batch_size,
+            uniform_batch_size=uniform_batch_size,
+            prepend_frames=0,
+        )
         # MPS: keep on device to avoid sync overhead in Phase 4 color correction
         if ctx['vae_device'].type == 'mps' and images.device.type != 'mps':
             ctx['input_images'] = images.to(ctx['vae_device'])

@@ -434,7 +434,9 @@ def generate_output_path(input_path: str, output_format: str, output_dir: Option
     else:
         output_path = base_dir / f"{input_name}{file_suffix}.mp4"
     
-    return str(output_path.resolve())
+    # Preserve the lexical path so secure writers can reject symlink/reparse
+    # components instead of receiving an already-resolved target path.
+    return os.path.abspath(os.fspath(output_path))
 
 
 def process_single_file(input_path: str, args: argparse.Namespace, device_list: List[str], 

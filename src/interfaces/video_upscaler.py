@@ -270,6 +270,9 @@ class SeedVR2VideoUpscaler(io.ComfyNode):
             image,
             resolution=resolution,
             max_resolution=max_resolution,
+            batch_size=batch_size,
+            uniform_batch_size=uniform_batch_size,
+            prepend_frames=prepend_frames,
         )
         
         # Track execution state in local variables (not instance)

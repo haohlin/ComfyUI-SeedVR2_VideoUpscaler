@@ -12,6 +12,7 @@ import urllib.request
 from typing import Optional
 from tqdm import tqdm
 import time
+from enum import Enum
 
 from .model_registry import MODEL_REGISTRY, DEFAULT_VAE
 from .constants import (
@@ -33,7 +34,14 @@ from .secure_io import (
     open_staged_file,
     stat_regular_file_nofollow,
     staging_path,
+    unlink_regular_file_nofollow,
 )
+
+
+class FileValidation(Enum):
+    VALID = "valid"
+    CORRUPT = "corrupt"
+    UNSAFE = "unsafe"
 
 def load_validation_cache(cache_dir: Optional[str] = None):
     """
@@ -106,7 +114,11 @@ def is_file_validated_cached(
     return False
 
 
-def validate_file(filepath: str, expected_hash: Optional[str] = None, cache_dir: Optional[str] = None) -> bool:
+def validate_file_status(
+    filepath: str,
+    expected_hash: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+) -> FileValidation:
     """
     File validation with hash check and cache update.
     
@@ -120,12 +132,12 @@ def validate_file(filepath: str, expected_hash: Optional[str] = None, cache_dir:
             file_stat = os.fstat(stream.fileno())
             file_size = file_stat.st_size
             if file_size == 0:
-                return False
+                return FileValidation.CORRUPT
 
             if filepath.endswith('.safetensors'):
                 header_size = int.from_bytes(stream.read(8), 'little')
                 if header_size <= 0 or header_size > file_size:
-                    return False
+                    return FileValidation.CORRUPT
                 stream.seek(0)
 
             if expected_hash:
@@ -133,16 +145,16 @@ def validate_file(filepath: str, expected_hash: Optional[str] = None, cache_dir:
                 while chunk := stream.read(DOWNLOAD_CHUNK_SIZE):
                     sha256.update(chunk)
                 if sha256.hexdigest() != expected_hash:
-                    return False
+                    return FileValidation.CORRUPT
 
                 current = stat_regular_file_nofollow(filepath)
                 identity = (
                     "st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns"
                 )
                 if any(getattr(current, field) != getattr(file_stat, field) for field in identity):
-                    return False
+                    return FileValidation.UNSAFE
     except (OSError, RuntimeError, ValueError):
-        return False
+        return FileValidation.UNSAFE
 
     if expected_hash:
         canonical_path = os.path.abspath(filepath)
@@ -158,7 +170,12 @@ def validate_file(filepath: str, expected_hash: Optional[str] = None, cache_dir:
         }
         save_validation_cache(cache, cache_dir)
 
-    return True
+    return FileValidation.VALID
+
+
+def validate_file(filepath: str, expected_hash: Optional[str] = None, cache_dir: Optional[str] = None) -> bool:
+    """Compatibility wrapper returning whether secure validation succeeded."""
+    return validate_file_status(filepath, expected_hash, cache_dir) is FileValidation.VALID
 
 
 @contextmanager
@@ -277,23 +294,34 @@ def download_weight(dit_model: str, vae_model: str, model_dir: Optional[str] = N
             if debug:
                 debug.log(f"Validating {filename}...", category="setup", force=True)
             
-            if validate_file(filepath, expected_hash, cache_dir):
+            validation = validate_file_status(filepath, expected_hash, cache_dir)
+            if validation is FileValidation.VALID:
                 # Debug log: Model validated successfully
                 if debug:
                     debug.log(f"{model_type} model validated successfully: {filepath}", category="setup")
                 continue
-            else:
+            elif validation is FileValidation.CORRUPT:
                 # File is corrupted
                 if debug:
                     debug.log(f"File corrupted: {filename}, re-downloading...", 
                             level="WARNING", category="download", force=True)
-                os.remove(filepath)
+                try:
+                    unlink_regular_file_nofollow(filepath)
+                except (OSError, RuntimeError):
+                    return False
                 # Clear from cache
                 cache = load_validation_cache(cache_dir)
                 cache_key = os.path.abspath(filepath)
                 if cache_key in cache:
                     del cache[cache_key]
                     save_validation_cache(cache, cache_dir)
+            else:
+                if debug:
+                    debug.log(
+                        f"Unsafe model path rejected without mutation: {filename}",
+                        level="ERROR", category="download", force=True,
+                    )
+                return False
         
         # Download file
         url = HUGGINGFACE_BASE_URL.format(repo=repo, filename=filename)
@@ -318,20 +346,30 @@ def download_weight(dit_model: str, vae_model: str, model_dir: Optional[str] = N
             
             if download_with_resume(url, filepath, debug):
                 # Validate downloaded file
-                if validate_file(filepath, expected_hash, cache_dir):
+                validation = validate_file_status(filepath, expected_hash, cache_dir)
+                if validation is FileValidation.VALID:
                     if debug:
                         debug.log(f"Downloaded and validated: {filename}", 
                                  category="success", force=True)
                     success = True
                     break
-                else:
+                elif validation is FileValidation.CORRUPT:
                     # Remove corrupted download
                     for f in [filepath, temp_file]:
-                        if os.path.exists(f):
-                            os.remove(f)
+                        try:
+                            unlink_regular_file_nofollow(f)
+                        except (OSError, RuntimeError):
+                            return False
                     if debug:
                         debug.log(f"Downloaded file failed validation, retrying...", 
                                  level="WARNING", category="download", force=True)
+                else:
+                    if debug:
+                        debug.log(
+                            f"Downloaded model path became unsafe; refusing cleanup: {filename}",
+                            level="ERROR", category="download", force=True,
+                        )
+                    return False
         
         if not success:
             if debug:

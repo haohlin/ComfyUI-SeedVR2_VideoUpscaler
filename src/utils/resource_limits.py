@@ -18,6 +18,7 @@ MAX_OUTPUT_BYTES = 64 * 1024 * 1024 * 1024
 # maxima. This makes long, high-resolution jobs finite even when streamed.
 MAX_PIXEL_FRAMES = MAX_OUTPUT_BYTES // 3
 MULTI_GPU_OUTPUT_COPY_FACTOR = 5
+TENSOR_BATCH_PEAK_COPY_FACTOR = 4
 DEFAULT_CHUNK_SIZE = 25
 
 
@@ -92,25 +93,55 @@ def validate_tensor_workload(
     *,
     resolution: int,
     max_resolution: int,
+    batch_size: int | None = None,
+    uniform_batch_size: bool = False,
+    prepend_frames: int = 0,
 ) -> tuple[int, int]:
     if not hasattr(image, "shape") or len(image.shape) != 4:
         raise ValueError("Input image tensor must have shape [frames, height, width, channels]")
     frames, height, width, channels = (int(value) for value in image.shape)
     element_size = int(image.element_size()) if hasattr(image, "element_size") else 4
+    if batch_size is None:
+        batch_size = frames
+    if not isinstance(batch_size, int) or batch_size <= 0:
+        raise ValueError("Batch size must be a positive integer")
+    if not isinstance(uniform_batch_size, bool):
+        raise ValueError("Uniform batch setting must be boolean")
+    if not isinstance(prepend_frames, int) or prepend_frames < 0:
+        raise ValueError("Prepend frames must be a non-negative integer")
     input_bytes = frames * height * width * channels * element_size
     if input_bytes > MAX_IN_MEMORY_BYTES:
         raise ValueError("Input tensor bytes exceed safety limit")
-    return validate_media_workload(
+    effective_frames = frames + prepend_frames
+    allocation_frames = min(effective_frames, batch_size)
+    if uniform_batch_size and allocation_frames < batch_size:
+        allocation_frames = batch_size
+    padded_allocation_frames = allocation_frames
+    if padded_allocation_frames % 4 != 1:
+        padded_allocation_frames = ((padded_allocation_frames - 1) // 4 + 1) * 4 + 1
+
+    target_width, target_height = validate_media_workload(
         width=width,
         height=height,
-        frames=frames,
+        frames=effective_frames,
         resolution=resolution,
         max_resolution=max_resolution,
-        chunk_size=frames,
+        chunk_size=allocation_frames,
         input_bytes=None,
         channels=channels,
-        bytes_per_channel=4,
+        bytes_per_channel=max(4, element_size),
     )
+    peak_bytes = (
+        target_width
+        * target_height
+        * padded_allocation_frames
+        * channels
+        * max(4, element_size)
+        * TENSOR_BATCH_PEAK_COPY_FACTOR
+    )
+    if peak_bytes > MAX_IN_MEMORY_BYTES:
+        raise ValueError("Estimated padded tensor peak exceeds safety limit")
+    return target_width, target_height
 
 
 def validate_multi_gpu_materialization(
