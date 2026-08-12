@@ -9,6 +9,7 @@ from typing import Tuple, Dict, Any, Optional
 from ..utils.constants import get_base_cache_dir, __version__
 from ..utils.downloads import download_weight
 from ..utils.debug import Debug
+from ..utils.resource_limits import validate_tensor_workload
 from ..core.generation_phases import (
     encode_all_batches, 
     upscale_all_batches, 
@@ -263,6 +264,13 @@ class SeedVR2VideoUpscaler(io.ComfyNode):
         """
         # Initialize debug (stateless - stored in local variable)
         debug = Debug(enabled=enable_debug)
+
+        # Reject unsafe tensor and target sizes before model lookup or generation allocation.
+        validate_tensor_workload(
+            image,
+            resolution=resolution,
+            max_resolution=max_resolution,
+        )
         
         # Track execution state in local variables (not instance)
         runner = None

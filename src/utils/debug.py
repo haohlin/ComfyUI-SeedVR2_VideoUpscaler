@@ -6,6 +6,7 @@ for all pipeline stages, including BlockSwap operations.
 """
 
 import time
+import sys
 import torch
 import gc
 from typing import Optional, List, Dict, Any, Union
@@ -83,9 +84,10 @@ class Debug:
         "none" : "",
     }
     
-    def __init__(self, enabled: bool = False, show_timestamps: bool = True):
+    def __init__(self, enabled: bool = False, show_timestamps: bool = True, stream=None):
         self.enabled = enabled
         self.show_timestamps = show_timestamps
+        self.stream = stream if stream is not None else sys.stdout
         self.timers: Dict[str, float] = {}
         self.memory_checkpoints: List[Dict[str, Any]] = []
         self.max_checkpoints = 100
@@ -139,7 +141,13 @@ class Debug:
         # Add indentation
         indent = " " * (indent_level * 2)
         
-        print(f"{prefix} {indent}{message}", flush=True)
+        safe_message = str(message).translate({
+            ord("\r"): r"\r",
+            ord("\n"): r"\n",
+            ord("\x00"): r"\0",
+            ord("\x1b"): r"\x1b",
+        })
+        print(f"{prefix} {indent}{safe_message}", file=self.stream, flush=True)
 
     def print_header(self, cli: bool = False) -> None:
         """Print the header with banner - always displayed"""

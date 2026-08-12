@@ -47,6 +47,7 @@ Model Support:
 import sys
 import os
 import argparse
+import queue
 import time
 import platform
 import multiprocessing as mp
@@ -61,6 +62,16 @@ if script_dir not in sys.path:
 
 # Set environment variable so all spawned processes can find modules
 os.environ['PYTHONPATH'] = script_dir + ':' + os.environ.get('PYTHONPATH', '')
+
+# Reserve original stdout before heavy imports. Real CLI JSONL invocations route
+# import-time human diagnostics away before torch and project modules load.
+_STARTUP_STDOUT = sys.stdout
+_pre_parser = argparse.ArgumentParser(add_help=False)
+_pre_parser.add_argument("--cuda_device", type=str, default=None)
+_pre_parser.add_argument("--progress_format", choices=("human", "jsonl"), default="human")
+_pre_args, _ = _pre_parser.parse_known_args()
+if _pre_args.progress_format == "jsonl":
+    sys.stdout = sys.stderr
 
 # Ensure safe CUDA usage with multiprocessing
 if mp.get_start_method(allow_none=True) != 'spawn':
@@ -77,10 +88,6 @@ else:
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "backend:cudaMallocAsync")
 
     # Pre-parse arguments that must be handled before torch import
-    _pre_parser = argparse.ArgumentParser(add_help=False)
-    _pre_parser.add_argument("--cuda_device", type=str, default=None)
-    _pre_args, _ = _pre_parser.parse_known_args()
-    
     if _pre_args.cuda_device is not None:
         device_list_env = [x.strip() for x in _pre_args.cuda_device.split(',') if x.strip()!='']
         
@@ -110,6 +117,7 @@ import cv2
 import numpy as np
 import subprocess
 import shutil
+from PIL import Image
 
 # Project imports
 from src.utils.downloads import download_weight
@@ -133,7 +141,16 @@ from src.core.generation_phases import (
 from src.utils.debug import Debug
 from src.optimization.memory_manager import clear_memory, get_gpu_backend, is_cuda_available
 from src.cli_progress import ProgressReporter
+from src.utils.resource_limits import (
+    DEFAULT_CHUNK_SIZE,
+    MAX_OUTPUT_BYTES,
+    validate_input_size,
+    validate_media_workload,
+)
+from src.utils.secure_io import atomic_publish, ensure_safe_directory, staging_path
 debug = Debug(enabled=False)  # Will be enabled via --debug CLI flag
+WORKER_RESULT_TIMEOUT_SECONDS = 30 * 60
+WORKER_HANDOFF_TIMEOUT_SECONDS = 30
 
 
 # =============================================================================
@@ -194,20 +211,15 @@ class FFMPEGVideoWriter:
     
     def release(self):
         if self.proc:
+            proc = self.proc
             try:
-                self.proc.stdin.close()
+                proc.stdin.close()
             except Exception:
                 pass  # Ignore errors on close
-            
-            self.proc.wait()
-            
-            if self.proc.returncode != 0:
-                debug.log(
-                    f"ffmpeg exited with code {self.proc.returncode}. "
-                    "Check output file for corruption.",
-                    level="WARNING", force=True, category="file"
-                )
             self.proc = None
+            proc.wait()
+            if proc.returncode != 0:
+                raise RuntimeError(f"ffmpeg exited with code {proc.returncode}")
 
 
 # =============================================================================
@@ -471,6 +483,9 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
     if input_type == "video":
         if not os.path.exists(input_path):
             raise FileNotFoundError(f"Video file not found: {input_path}")
+
+        input_bytes = os.path.getsize(input_path) if os.path.isfile(input_path) else None
+        validate_input_size(input_bytes)
         
         cap = cv2.VideoCapture(input_path)
         if not cap.isOpened():
@@ -499,6 +514,16 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
                      level="WARNING", category="file", force=True)
             cap.release()
             return 0
+
+        validate_media_workload(
+            width=width,
+            height=height,
+            frames=frames_to_process,
+            resolution=args.resolution,
+            max_resolution=args.max_resolution,
+            chunk_size=args.chunk_size,
+            input_bytes=input_bytes,
+        )
         
         # Streaming mode: process in chunks
         chunk_size = args.chunk_size if args.chunk_size > 0 else frames_to_process
@@ -510,9 +535,11 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
                      category="info", force=True, indent_level=1)
         
         is_png = args.output_format == "png"
+        video_output_path = output_path if is_png else staging_path(output_path)
         video_writer = None
         overlap = args.temporal_overlap
         frames_written = 0
+        output_bytes_written = 0
         chunk_idx = 0
         base_name = Path(input_path).stem
         
@@ -538,12 +565,19 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
                 )
             if is_png:
                 save_frames_to_image(result, output_path, base_name)
+                output_bytes_written = _enforce_png_chunk_size(
+                    output_path,
+                    base_name,
+                    start_index=0,
+                    frame_count=int(result.shape[0]),
+                    existing_bytes=output_bytes_written,
+                )
             else:
-                video_writer = save_frames_to_video(result, output_path, fps, 
+                video_writer = save_frames_to_video(result, video_output_path, fps,
                     video_backend=args.video_backend, use_10bit=args.use_10bit)
+                _enforce_output_size(video_output_path)
                 if video_writer is not None:
                     video_writer.release()
-                _validate_finalized_video(output_path)
             
             frames_written = result.shape[0]
         
@@ -578,9 +612,17 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
                     )
                 if is_png:
                     save_frames_to_image(result, output_path, base_name, start_index=frames_written)
+                    output_bytes_written = _enforce_png_chunk_size(
+                        output_path,
+                        base_name,
+                        start_index=int(frames_written),
+                        frame_count=int(result.shape[0]),
+                        existing_bytes=output_bytes_written,
+                    )
                 else:
-                    video_writer = save_frames_to_video(result, output_path, fps, writer=video_writer,
+                    video_writer = save_frames_to_video(result, video_output_path, fps, writer=video_writer,
                         video_backend=args.video_backend, use_10bit=args.use_10bit)
+                    _enforce_output_size(video_output_path)
                 
                 frames_written += result.shape[0]
                 del result
@@ -589,8 +631,14 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
             cap.release()
             if video_writer is not None:
                 video_writer.release()
-            if not is_png:
-                _validate_finalized_video(output_path)
+        if frames_written != frames_to_process:
+            raise RuntimeError(
+                f"Video frame count mismatch: expected {frames_to_process}, wrote {frames_written}"
+            )
+        if not is_png:
+            _validate_finalized_video(video_output_path, expected_frames=frames_to_process)
+            _enforce_output_size(video_output_path)
+            atomic_publish(video_output_path, output_path)
         
         if streaming:
             debug.log("", category="none", force=True)
@@ -603,7 +651,30 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
         return frames_written
     
     # === IMAGE PROCESSING ===
+    is_input_file = os.path.isfile(input_path)
+    input_bytes = os.path.getsize(input_path) if is_input_file else None
+    validate_input_size(input_bytes)
+    if is_input_file:
+        image_width, image_height = _probe_image_dimensions(input_path)
+        validate_media_workload(
+            width=image_width,
+            height=image_height,
+            frames=1,
+            resolution=args.resolution,
+            max_resolution=args.max_resolution,
+            chunk_size=1,
+            input_bytes=input_bytes,
+        )
     frames_tensor, _ = extract_frames_from_image(input_path)
+    validate_media_workload(
+        width=int(frames_tensor.shape[2]),
+        height=int(frames_tensor.shape[1]),
+        frames=int(frames_tensor.shape[0]),
+        resolution=args.resolution,
+        max_resolution=args.max_resolution,
+        chunk_size=int(frames_tensor.shape[0]),
+        input_bytes=input_bytes,
+    )
     
     processing_start = time.time()
     # Process frames (multiprocessing only for multi-GPU)
@@ -626,7 +697,7 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
     debug.log(f"Processing time: {time.time() - processing_start:.2f}s", category="timing")
     
     # Save single image
-    os.makedirs(Path(output_path).parent, exist_ok=True)
+    ensure_safe_directory(Path(output_path).parent)
     frame_np = (result[0].cpu().numpy() * 255.0).astype(np.uint8)
     if progress is not None and progress.enabled:
         progress.mark_output_started(
@@ -641,6 +712,18 @@ def process_single_file(input_path: str, args: argparse.Namespace, device_list: 
     
     debug.log(f"Output saved to: {output_path}", category="file", force=True)
     return 1
+
+
+def _probe_image_dimensions(input_path: str) -> Tuple[int, int]:
+    """Read image header dimensions without decoding pixel storage."""
+    try:
+        with Image.open(input_path) as image:
+            width, height = image.size
+    except Exception as exc:
+        raise ValueError("Cannot read image dimensions") from exc
+    if width <= 0 or height <= 0:
+        raise ValueError("Invalid image dimensions")
+    return int(width), int(height)
 
 
 def _read_frames_from_cap(cap: cv2.VideoCapture, max_frames: int) -> Optional[torch.Tensor]:
@@ -717,7 +800,15 @@ def _stream_video_chunks(
         read_count = min(chunk_size, frames_to_process - frames_read)
         new_frames = _read_frames_from_cap(cap, read_count)
         if new_frames is None:
-            break
+            raise RuntimeError(
+                f"Video decoder reached premature end after {frames_read} of "
+                f"{frames_to_process} frames"
+            )
+        if int(new_frames.shape[0]) != read_count:
+            raise RuntimeError(
+                f"Video decoder reached premature end after {frames_read + int(new_frames.shape[0])} "
+                f"of {frames_to_process} frames"
+            )
         frames_read += new_frames.shape[0]
         chunk_idx += 1
         
@@ -774,6 +865,8 @@ def _stream_video_chunks(
         # Remove context frames from output
         if context_count > 0:
             result = result[context_count:]
+        if int(result.shape[0]) != int(new_frames.shape[0]):
+            raise RuntimeError("Processed chunk frame count does not match decoded input")
         
         # Save tail for next chunk context
         prev_raw_tail = new_frames[-overlap:].clone() if overlap > 0 else None
@@ -813,12 +906,49 @@ def _save_image_bgr(frame_np: np.ndarray, file_path: str) -> None:
         frame_bgr = cv2.cvtColor(frame_np, cv2.COLOR_RGBA2BGRA)
     else:
         frame_bgr = cv2.cvtColor(frame_np, cv2.COLOR_RGB2BGR)
-    if not cv2.imwrite(file_path, frame_bgr):
-        raise RuntimeError("Image output write failed")
+    staged = staging_path(file_path)
+    try:
+        if not cv2.imwrite(staged, frame_bgr):
+            raise RuntimeError("Image output write failed")
+        _enforce_output_size(staged)
+        atomic_publish(staged, file_path)
+    finally:
+        try:
+            os.unlink(staged)
+        except FileNotFoundError:
+            pass
 
 
-def _validate_finalized_video(file_path: str) -> None:
-    """Fail closed unless finalized output is a nonempty, readable video."""
+def _enforce_output_size(file_path: str, existing_bytes: int = 0) -> int:
+    """Add one output file to bounded byte accounting without large fixtures."""
+    try:
+        total_bytes = existing_bytes + os.path.getsize(file_path)
+    except OSError:
+        return existing_bytes
+    if total_bytes > MAX_OUTPUT_BYTES:
+        raise RuntimeError("Media output exceeds safety limit")
+    return total_bytes
+
+
+def _enforce_png_chunk_size(
+    output_dir: str,
+    base_name: str,
+    *,
+    start_index: int,
+    frame_count: int,
+    existing_bytes: int,
+) -> int:
+    total_bytes = existing_bytes
+    for index in range(start_index, start_index + frame_count):
+        path = os.path.join(output_dir, f"{base_name}_{index:06d}.png")
+        total_bytes = _enforce_output_size(path, total_bytes)
+    return total_bytes
+
+
+def _validate_finalized_video(file_path: str, expected_frames: int) -> None:
+    """Fail closed unless output contains exactly expected bounded frame count."""
+    if expected_frames <= 0:
+        raise RuntimeError("Finalized video expected frame count must be positive")
     try:
         if not os.path.isfile(file_path) or os.path.getsize(file_path) <= 0:
             raise RuntimeError("Finalized video output validation failed")
@@ -827,9 +957,18 @@ def _validate_finalized_video(file_path: str) -> None:
 
     cap = cv2.VideoCapture(file_path)
     try:
-        readable, frame = cap.read() if cap.isOpened() else (False, None)
-        if not readable or frame is None:
+        if not cap.isOpened():
             raise RuntimeError("Finalized video output validation failed")
+        decoded = 0
+        while decoded <= expected_frames:
+            readable, frame = cap.read()
+            if not readable or frame is None:
+                break
+            decoded += 1
+        if decoded != expected_frames:
+            raise RuntimeError(
+                f"Finalized video frame count mismatch: expected {expected_frames}, got {decoded}"
+            )
     finally:
         cap.release()
 
@@ -866,7 +1005,7 @@ def save_frames_to_video(
     
     if writer is None:
         debug.log(f"Saving {T} frames to video: {output_path} (backend={video_backend})", category="file")
-        os.makedirs(Path(output_path).parent, exist_ok=True)
+        ensure_safe_directory(Path(output_path).parent)
         if video_backend == "ffmpeg":
             writer = FFMPEGVideoWriter(output_path, W, H, fps, use_10bit)
         else:
@@ -905,7 +1044,7 @@ def save_frames_to_image(
     Returns:
         Number of frames saved
     """
-    os.makedirs(output_dir, exist_ok=True)
+    ensure_safe_directory(output_dir)
     
     frames_np = (frames_tensor.cpu().numpy() * 255.0).astype(np.uint8)
     total = frames_np.shape[0]
@@ -1184,68 +1323,131 @@ def _worker_process(
         video_info: Optional dict with 'video_path', 'start_frame', 'end_frame'
                    for video streaming mode
     """
-    # Create debug instance for this worker
-    worker_debug = Debug(enabled=shared_args["debug"])
-    
+    if shared_args.get("progress_format") == "jsonl":
+        sys.stdout = sys.stderr
+    worker_debug = Debug(enabled=shared_args["debug"], stream=sys.stdout)
     args = argparse.Namespace(**shared_args)
-    
-    # Video streaming mode: worker reads and processes its assigned segment
-    if video_info is not None:
-        cap = cv2.VideoCapture(video_info['video_path'])
-        cap.set(cv2.CAP_PROP_POS_FRAMES, video_info['start_frame'])
-        
-        segment_frames = video_info['end_frame'] - video_info['start_frame']
-        chunk_size = args.chunk_size if args.chunk_size > 0 else segment_frames
-        
-        worker_debug.log(f"GPU {proc_idx}: frames {video_info['start_frame']}-{video_info['end_frame']} "
-                        f"({segment_frames} frames, chunks of {chunk_size})",
-                        category="generation", force=True)
-        
-        # Only GPU 0 uses prepend_frames (applies to video start only)
-        worker_args = argparse.Namespace(**vars(args))
-        if proc_idx != 0:
-            worker_args.prepend_frames = 0
-        
-        # Enable model caching within worker only if requested
-        runner_cache = {} if (args.cache_dit or args.cache_vae) else None
-        
-        total_chunks = (segment_frames + chunk_size - 1) // chunk_size
-        results = []
-        for result in _stream_video_chunks(
-            cap=cap,
-            frames_to_process=segment_frames,
-            chunk_size=chunk_size,
-            overlap=args.temporal_overlap,
-            args=worker_args,
-            device_id="0",
-            debug=worker_debug,
-            runner_cache=runner_cache,
-            log_progress=total_chunks > 1,
-            total_chunks=total_chunks,
-            log_prefix=f"[GPU {proc_idx}] "
-        ):
-            results.append(result.cpu())
-        
-        cap.release()
-        result_tensor = torch.cat(results, dim=0) if results else torch.empty(0, dtype=torch.float32)
-    
-    # Pre-loaded frames mode (original behavior)
-    else:
-        frames_tensor = torch.from_numpy(frames_np).to(torch.float16)
-        result_tensor = _process_frames_core(
-            frames_tensor=frames_tensor,
-            args=args,
-            device_id="0",
-            debug=worker_debug,
-            runner_cache=None
+    cap = None
+    try:
+        if video_info is not None:
+            segment_frames = video_info['end_frame'] - video_info['start_frame']
+            if segment_frames <= 0:
+                raise RuntimeError("Worker received a zero-frame assignment")
+            cap = cv2.VideoCapture(video_info['video_path'])
+            if not cap.isOpened():
+                raise RuntimeError("Worker could not open assigned video")
+            cap.set(cv2.CAP_PROP_POS_FRAMES, video_info['start_frame'])
+            chunk_size = min(args.chunk_size, segment_frames)
+            worker_debug.log(
+                f"GPU {proc_idx}: frames {video_info['start_frame']}-{video_info['end_frame']} "
+                f"({segment_frames} frames, chunks of {chunk_size})",
+                category="generation", force=True,
+            )
+            worker_args = argparse.Namespace(**vars(args))
+            if proc_idx != 0:
+                worker_args.prepend_frames = 0
+            runner_cache = {} if (args.cache_dit or args.cache_vae) else None
+            total_chunks = (segment_frames + chunk_size - 1) // chunk_size
+            results = list(_stream_video_chunks(
+                cap=cap,
+                frames_to_process=segment_frames,
+                chunk_size=chunk_size,
+                overlap=args.temporal_overlap,
+                args=worker_args,
+                device_id="0",
+                debug=worker_debug,
+                runner_cache=runner_cache,
+                log_progress=total_chunks > 1,
+                total_chunks=total_chunks,
+                log_prefix=f"[GPU {proc_idx}] ",
+            ))
+            result_tensor = torch.cat([result.cpu() for result in results], dim=0)
+        else:
+            if frames_np is None or len(frames_np) == 0:
+                raise RuntimeError("Worker received a zero-frame assignment")
+            frames_tensor = torch.from_numpy(frames_np).to(torch.float16)
+            result_tensor = _process_frames_core(
+                frames_tensor=frames_tensor,
+                args=args,
+                device_id="0",
+                debug=worker_debug,
+                runner_cache=None,
+            )
+        return_queue.put((proc_idx, True, result_tensor.share_memory_(), None))
+        done_barrier.wait(timeout=WORKER_HANDOFF_TIMEOUT_SECONDS)
+    except BaseException as exc:
+        try:
+            return_queue.put((proc_idx, False, None, f"{type(exc).__name__}: {exc}"))
+        except Exception:
+            pass
+    finally:
+        if cap is not None:
+            cap.release()
+
+
+def _build_video_worker_assignments(
+    *,
+    start_frame: int,
+    total_frames: int,
+    device_list: List[str],
+    overlap: int,
+) -> List[Dict[str, Any]]:
+    if total_frames <= 0 or not device_list:
+        raise ValueError("Multi-GPU processing requires frames and devices")
+    worker_count = min(total_frames, len(device_list))
+    base_per_gpu, remainder = divmod(total_frames, worker_count)
+    assignments = []
+    current_start = start_frame
+    for idx, device_id in enumerate(device_list[:worker_count]):
+        unique_frames = base_per_gpu + (1 if idx < remainder else 0)
+        end_frame = current_start + unique_frames
+        read_end = min(
+            end_frame + (overlap if idx < worker_count - 1 else 0),
+            start_frame + total_frames,
         )
-    
-    # Share tensor memory for efficient cross-process transfer (avoids pickling large arrays)
-    return_queue.put((proc_idx, result_tensor.share_memory_()))
-    
-    # Wait for parent to copy shared tensors before exiting
-    # (shared memory requires creating process to stay alive during access)
-    done_barrier.wait()
+        assignments.append({
+            "proc_idx": idx,
+            "device_id": device_id,
+            "start_frame": current_start,
+            "end_frame": read_end,
+        })
+        current_start = end_frame
+    return assignments
+
+
+def _collect_worker_results(
+    *,
+    workers: List[Any],
+    return_queue: Any,
+    expected_results: int,
+    timeout_seconds: float = WORKER_RESULT_TIMEOUT_SECONDS,
+    poll_interval: float = 0.25,
+) -> List[np.ndarray]:
+    if expected_results != len(workers) or expected_results <= 0:
+        raise RuntimeError("Worker result count does not match started workers")
+    deadline = time.monotonic() + timeout_seconds
+    results: List[Optional[np.ndarray]] = [None] * expected_results
+    while sum(result is not None for result in results) < expected_results:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("Timed out waiting for multi-GPU worker results")
+        try:
+            proc_idx, succeeded, result_tensor, error = return_queue.get(
+                timeout=min(poll_interval, remaining)
+            )
+        except queue.Empty:
+            exited = [worker.exitcode for worker in workers if not worker.is_alive()]
+            if exited:
+                raise RuntimeError(f"Multi-GPU worker exited before returning a result: {exited}")
+            continue
+        if not succeeded:
+            raise RuntimeError(f"Multi-GPU worker failed: {error}")
+        if not isinstance(proc_idx, int) or not 0 <= proc_idx < expected_results:
+            raise RuntimeError("Multi-GPU worker returned an invalid index")
+        if results[proc_idx] is not None:
+            raise RuntimeError("Multi-GPU worker returned duplicate result")
+        results[proc_idx] = result_tensor.numpy().copy()
+    return [result for result in results if result is not None]
 
 
 def _single_gpu_direct_processing(
@@ -1307,13 +1509,9 @@ def _gpu_processing(
     Returns:
         Upscaled frames tensor [T', H', W', C], Float32, range [0,1]
     """
-    num_devices = len(device_list)
     overlap = args.temporal_overlap
-    
-    return_queue = mp.Queue(maxsize=0)
-    done_barrier = mp.Barrier(num_devices + 1)
-    workers = []
     shared_args = vars(args).copy()
+    work_items = []
     
     # Video streaming mode: distribute frame ranges to workers
     if video_info is not None:
@@ -1321,80 +1519,89 @@ def _gpu_processing(
         start_frame = video_info['start_frame']
         video_path = video_info['video_path']
         
-        base_per_gpu = total_frames // num_devices
-        remainder = total_frames % num_devices
-        
-        current_start = start_frame
-        for idx, device_id in enumerate(device_list):
-            gpu_frames = base_per_gpu + (1 if idx < remainder else 0)
-            gpu_end = current_start + gpu_frames
-            
-            # Add overlap frames for blending (except last GPU)
-            if idx < num_devices - 1 and overlap > 0:
-                gpu_end = min(gpu_end + overlap, start_frame + total_frames)
-            
+        assignments = _build_video_worker_assignments(
+            start_frame=start_frame,
+            total_frames=total_frames,
+            device_list=device_list,
+            overlap=overlap,
+        )
+        for assignment in assignments:
             worker_video_info = {
                 'video_path': video_path,
-                'start_frame': current_start,
-                'end_frame': gpu_end,
+                'start_frame': assignment['start_frame'],
+                'end_frame': assignment['end_frame'],
             }
-            
-            os.environ["CUDA_VISIBLE_DEVICES"] = device_id
-            p = mp.Process(
-                target=_worker_process,
-                args=(idx, device_id, None, shared_args, return_queue, done_barrier),
-                kwargs={'video_info': worker_video_info}
-            )
-            p.start()
-            workers.append(p)
-            
-            current_start += gpu_frames
+            work_items.append((assignment['device_id'], None, worker_video_info))
     
     # Pre-loaded frames mode (original behavior for images or non-streaming)
     else:
         total_frames = frames_tensor.shape[0]
         
-        if overlap > 0 and num_devices > 1:
-            chunk_with_overlap = total_frames // num_devices + overlap
+        worker_count = min(total_frames, len(device_list))
+        if worker_count <= 0:
+            raise ValueError("Multi-GPU processing requires at least one frame")
+        active_devices = device_list[:worker_count]
+        if overlap > 0 and worker_count > 1:
+            chunk_with_overlap = total_frames // worker_count + overlap
             if args.batch_size > 1:
                 chunk_with_overlap = ((chunk_with_overlap + args.batch_size - 1) // args.batch_size) * args.batch_size
             base_chunk_size = chunk_with_overlap - overlap
 
             chunks = []
-            for i in range(num_devices):
+            for i in range(worker_count):
                 start_idx = i * base_chunk_size
-                if i == num_devices - 1:
+                if i == worker_count - 1:
                     end_idx = total_frames
                 else:
                     end_idx = min(start_idx + chunk_with_overlap, total_frames)
                 chunks.append(frames_tensor[start_idx:end_idx])
         else:
-            chunks = torch.chunk(frames_tensor, num_devices, dim=0)
+            chunks = torch.chunk(frames_tensor, worker_count, dim=0)
 
-        for idx, (device_id, chunk_tensor) in enumerate(zip(device_list, chunks)):
+        for device_id, chunk_tensor in zip(active_devices, chunks):
+            if int(chunk_tensor.shape[0]) <= 0:
+                continue
+            work_items.append((device_id, chunk_tensor.cpu().numpy(), None))
+
+    if not work_items:
+        raise RuntimeError("Multi-GPU processing produced no worker assignments")
+    return_queue = mp.Queue(maxsize=len(work_items))
+    done_barrier = mp.Barrier(len(work_items) + 1)
+    workers = []
+    try:
+        for idx, (device_id, frames_np, worker_video_info) in enumerate(work_items):
             os.environ["CUDA_VISIBLE_DEVICES"] = device_id
-            p = mp.Process(
+            process = mp.Process(
                 target=_worker_process,
-                args=(idx, device_id, chunk_tensor.cpu().numpy(), shared_args, return_queue, done_barrier),
+                args=(idx, device_id, frames_np, shared_args, return_queue, done_barrier),
+                kwargs={'video_info': worker_video_info},
             )
-            p.start()
-            workers.append(p)
+            process.start()
+            workers.append(process)
+        results_np = _collect_worker_results(
+            workers=workers,
+            return_queue=return_queue,
+            expected_results=len(workers),
+        )
+        done_barrier.wait(timeout=WORKER_HANDOFF_TIMEOUT_SECONDS)
+        for process in workers:
+            process.join(timeout=WORKER_HANDOFF_TIMEOUT_SECONDS)
+            if process.is_alive():
+                raise RuntimeError("Timed out joining multi-GPU worker")
+            if process.exitcode != 0:
+                raise RuntimeError(f"Multi-GPU worker exited with code {process.exitcode}")
+    except BaseException:
+        try:
+            done_barrier.abort()
+        except Exception:
+            pass
+        for process in workers:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
+        raise
 
-    # Collect results before joining to prevent deadlock
-    # Tensors arrive via shared memory - copy to numpy while workers still alive
-    results_np = [None] * num_devices
-    collected = 0
-    while collected < num_devices:
-        proc_idx, result_tensor = return_queue.get()
-        results_np[proc_idx] = result_tensor.numpy()
-        collected += 1
-    
-    # Release workers now that shared tensors are copied
-    done_barrier.wait()
-    
-    # Now safe to join
-    for p in workers:
-        p.join()
+    num_devices = len(results_np)
 
     # Concatenate results with overlap blending using shared function
     if args.temporal_overlap > 0 and num_devices > 1:        
@@ -1542,9 +1749,9 @@ Examples:
                         help="Skip N initial frames (default: 0)")
     process_group.add_argument("--load_cap", type=int, default=0,
                         help="Load maximum N frames from video. 0 = load all (default: 0)")
-    process_group.add_argument("--chunk_size", type=int, default=0,
+    process_group.add_argument("--chunk_size", type=int, default=DEFAULT_CHUNK_SIZE,
                         help="Frames per chunk for streaming mode. When > 0, processes video in "
-                             "memory-bounded chunks of N frames. 0 = load all frames at once (default: 0)")
+                             f"memory-bounded chunks of N frames (default: {DEFAULT_CHUNK_SIZE})")
     process_group.add_argument("--prepend_frames", type=int, default=0,
                         help="Prepend N reversed frames to reduce start artifacts (auto-removed). Default: 0")
     process_group.add_argument("--temporal_overlap", type=int, default=0,
@@ -1681,7 +1888,15 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # Update debug instance with --debug flag
     debug.enabled = args.debug
-    progress = ProgressReporter(progress_format=args.progress_format)
+    machine_stream = _STARTUP_STDOUT if argv is None else sys.stdout
+    human_stream = sys.stderr if args.progress_format == "jsonl" else machine_stream
+    debug.stream = human_stream
+    progress = ProgressReporter(
+        progress_format=args.progress_format,
+        stream=machine_stream,
+    )
+    if args.progress_format == "jsonl":
+        sys.stdout = human_stream
     progress.start()
 
     try:
@@ -1691,6 +1906,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         debug.log("Arguments:", category="setup")
         for key, value in vars(args).items():
             debug.log(f"{key}: {value}", category="none", indent_level=1)
+
+        if args.chunk_size <= 0:
+            debug.log("--chunk_size must be positive", level="ERROR", category="setup", force=True)
+            return 1
+        if args.load_cap < 0 or args.skip_first_frames < 0:
+            debug.log("Frame limits must be non-negative", level="ERROR", category="setup", force=True)
+            return 1
 
         if args.vae_encode_tiled and args.vae_encode_tile_overlap >= args.vae_encode_tile_size:
             debug.log(f"VAE encode tile overlap ({args.vae_encode_tile_overlap}) must be smaller than tile size ({args.vae_encode_tile_size})", level="ERROR", category="vae", force=True)
@@ -1882,6 +2104,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         # print footer
         debug.print_footer()
+        sys.stdout = machine_stream
 
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -22,6 +22,7 @@ from .constants import (
     DOWNLOAD_MAX_RETRIES,
     DOWNLOAD_RETRY_DELAY
 )
+from .secure_io import atomic_publish, atomic_write_json, ensure_safe_directory, staging_path
 
 def load_validation_cache(cache_dir: Optional[str] = None):
     """
@@ -31,7 +32,7 @@ def load_validation_cache(cache_dir: Optional[str] = None):
         cache_dir: Optional directory containing cache file. If None, uses default.
     """
     cache_path = get_validation_cache_path(cache_dir)
-    if os.path.exists(cache_path):
+    if os.path.isfile(cache_path) and not os.path.islink(cache_path):
         try:
             with open(cache_path, 'r') as f:
                 return json.load(f)
@@ -50,15 +51,16 @@ def save_validation_cache(cache, cache_dir: Optional[str] = None):
     """
     cache_path = get_validation_cache_path(cache_dir)
     try:
-        # Ensure directory exists
-        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-        with open(cache_path, 'w') as f:
-            json.dump(cache, f, indent=2)
-    except:
+        atomic_write_json(cache_path, cache)
+    except (OSError, RuntimeError, TypeError, ValueError):
         pass
 
 
-def is_file_validated_cached(filepath: str, cache_dir: Optional[str] = None) -> bool:
+def is_file_validated_cached(
+    filepath: str,
+    expected_hash: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+) -> bool:
     """
     Check if file is validated using cache (fast).
     
@@ -66,17 +68,28 @@ def is_file_validated_cached(filepath: str, cache_dir: Optional[str] = None) -> 
         filepath: Path to file to check
         cache_dir: Optional directory containing cache file. If None, uses default.
     """
-    if not os.path.exists(filepath):
+    if not expected_hash or not os.path.isfile(filepath) or os.path.islink(filepath):
         return False
     
     cache = load_validation_cache(cache_dir)
-    filename = os.path.basename(filepath)
+    canonical_path = os.path.realpath(filepath)
+    cache_key = canonical_path
     
-    if filename in cache:
-        cached = cache[filename]
-        # Check if file hasn't changed since validation
-        if (cached.get('size') == os.path.getsize(filepath) and 
-            abs(cached.get('mtime', 0) - os.path.getmtime(filepath)) < 2):
+    if cache_key in cache:
+        cached = cache[cache_key]
+        try:
+            current = os.stat(filepath, follow_symlinks=False)
+        except OSError:
+            return False
+        if (
+            cached.get("path") == canonical_path
+            and cached.get("hash") == expected_hash
+            and cached.get("size") == current.st_size
+            and cached.get("mtime_ns") == current.st_mtime_ns
+            and cached.get("ctime_ns") == current.st_ctime_ns
+            and cached.get("device") == current.st_dev
+            and cached.get("inode") == current.st_ino
+        ):
             return True
     
     return False
@@ -91,7 +104,7 @@ def validate_file(filepath: str, expected_hash: Optional[str] = None, cache_dir:
         expected_hash: Optional SHA256 hash to verify against
         cache_dir: Optional directory for cache file. If None, uses default.
     """
-    if not os.path.exists(filepath):
+    if not os.path.isfile(filepath) or os.path.islink(filepath):
         return False
     
     file_size = os.path.getsize(filepath)
@@ -120,11 +133,17 @@ def validate_file(filepath: str, expected_hash: Optional[str] = None, cache_dir:
             return False
         
         # Update cache with validated info
+        file_stat = os.stat(filepath, follow_symlinks=False)
+        canonical_path = os.path.realpath(filepath)
         cache = load_validation_cache(cache_dir)
-        cache[os.path.basename(filepath)] = {
-            "size": os.path.getsize(filepath),
-            "mtime": os.path.getmtime(filepath),
-            "hash": expected_hash
+        cache[canonical_path] = {
+            "path": canonical_path,
+            "size": file_stat.st_size,
+            "mtime_ns": file_stat.st_mtime_ns,
+            "ctime_ns": file_stat.st_ctime_ns,
+            "device": file_stat.st_dev,
+            "inode": file_stat.st_ino,
+            "hash": expected_hash,
         }
         save_validation_cache(cache, cache_dir)
     
@@ -132,41 +151,46 @@ def validate_file(filepath: str, expected_hash: Optional[str] = None, cache_dir:
 
 
 def download_with_resume(url: str, filepath: str, debug=None) -> bool:
-    """Download with resume support and progress bar"""
-    temp_file = f"{filepath}.download"
-    existing_size = os.path.getsize(temp_file) if os.path.exists(temp_file) else 0
-    
-    headers = {'Range': f'bytes={existing_size}-'} if existing_size > 0 else {}
-    
+    """Download through a private same-directory stage and publish atomically."""
+    temp_file = None
     try:
-        req = urllib.request.Request(url, headers=headers)
+        target = os.path.abspath(filepath)
+        ensure_safe_directory(os.path.dirname(target))
+        temp_file = staging_path(target)
+        req = urllib.request.Request(url)
         with urllib.request.urlopen(req, timeout=30) as response:
             content_length = int(response.headers.get('Content-Length', 0))
-            total_size = existing_size + content_length
+            total_size = content_length
             
-            pbar = tqdm(total=total_size, initial=existing_size, unit='B', 
+            pbar = tqdm(total=total_size, initial=0, unit='B',
                        unit_scale=True, unit_divisor=1024, 
                        desc=os.path.basename(filepath))
             
-            with open(temp_file, 'ab' if existing_size else 'wb') as f:
+            with open(temp_file, 'wb') as f:
                 while chunk := response.read(DOWNLOAD_CHUNK_SIZE):
                     f.write(chunk)
                     pbar.update(len(chunk))
             pbar.close()
         
-        os.replace(temp_file, filepath)
+        atomic_publish(temp_file, target)
         return True
         
     except Exception as e:
         if debug:
             debug.log(f"Download error: {e}", level="ERROR", category="download", force=True)
         return False
+    finally:
+        if temp_file:
+            try:
+                os.unlink(temp_file)
+            except FileNotFoundError:
+                pass
 
 
 def download_weight(dit_model: str, vae_model: str, model_dir: Optional[str] = None, debug=None) -> bool:
     """Download SeedVR2 DiT and VAE models with integrity checking"""
     cache_dir = model_dir or get_base_cache_dir()
-    os.makedirs(cache_dir, exist_ok=True)
+    ensure_safe_directory(cache_dir)
     
     files_to_download = [
         (dit_model, MODEL_REGISTRY.get(dit_model)),
@@ -206,7 +230,7 @@ def download_weight(dit_model: str, vae_model: str, model_dir: Optional[str] = N
         repo = model_info.repo
         
         ## Quick cache check first
-        if is_file_validated_cached(filepath, cache_dir):
+        if is_file_validated_cached(filepath, expected_hash, cache_dir):
             # Debug log: Model already validated (using cache)
             if debug:
                 debug.log(f"{model_type} model already validated (cache): {filepath}", category="setup")
@@ -230,8 +254,9 @@ def download_weight(dit_model: str, vae_model: str, model_dir: Optional[str] = N
                 os.remove(filepath)
                 # Clear from cache
                 cache = load_validation_cache(cache_dir)
-                if filename in cache:
-                    del cache[filename]
+                cache_key = os.path.realpath(filepath)
+                if cache_key in cache:
+                    del cache[cache_key]
                     save_validation_cache(cache, cache_dir)
         
         # Download file
@@ -257,7 +282,7 @@ def download_weight(dit_model: str, vae_model: str, model_dir: Optional[str] = N
             
             if download_with_resume(url, filepath, debug):
                 # Validate downloaded file
-                if validate_file(filepath, expected_hash):
+                if validate_file(filepath, expected_hash, cache_dir):
                     if debug:
                         debug.log(f"Downloaded and validated: {filename}", 
                                  category="success", force=True)
